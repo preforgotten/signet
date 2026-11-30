@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signet specification</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<nav class="site">
+  <a class="brand" href="index.html">Signet</a>
+  <a href="introduction.html">Introduction</a>
+  <a href="spec.html" aria-current="page">Specification</a>
+</nav>
+<div class="page">
+<nav class="toc">
+  <a href="#scope">Scope</a>
+  <a href="#identities">Identities</a>
+  <a href="#transport">Transport</a>
+  <a href="#framing">Framing</a>
+  <a href="#encoding">Encoding</a>
+  <a href="#messages">Messages</a>
+  <a href="#delivery">Delivery</a>
+  <a href="#sealed-payload">Seal</a>
+  <a href="#limits">Limits</a>
+</nav>
+<div class="doc">
+<header class="top">
+  <p class="kicker">Specification · version 0</p>
+  <h1>Signet</h1>
+  <p class="lede">Normative for the bytes a Signet client and a Signet relay exchange. Signet Chat is the first application. The words must, must not, and may apply to implementations that claim conformance with version 0.</p>
+</header>
+<main>
+  <h2 id="scope">1. Scope</h2>
+  <p>This specification covers three layers:</p>
+  <ol>
+    <li>The TCP connection.</li>
+    <li>The length-prefixed frame.</li>
+    <li>The binary messages inside a frame, including the sealed envelope those messages carry.</li>
+  </ol>
+  <p>It does not cover how a client stores history on its own disk. A client may keep plaintext, or seal it under a local key. Peers never see that choice. It does not cover accounts across multiple devices, or forward secrecy. TLS is a wrapper around the TCP connection, specified only as that wrapper in <a href="#transport">section 3</a>.</p>
+
+  <h2 id="identities">2. Identities</h2>
+  <p>An account is a username plus two public keys:</p>
+  <ul>
+    <li>a 32-byte X25519 mailbox key, used for routing and for sealing</li>
+    <li>a 32-byte Ed25519 signing key, used only to sign a replacement of both keys</li>
+  </ul>
+  <p>A username is a display alias stored by the relay. It is a UTF-8 string compared exactly, with no case folding and no Unicode normalization. The relay does not restrict which strings are legal.</p>
+  <p>The relay will tell a client whatever keys it currently has stored for a username. A client that cares which person those keys belong to compares a fingerprint of each 32-byte key with the other person over some other channel. The reference fingerprint is hex of the first 8 bytes of SHA-256, with the bytes separated by colons.</p>
+
+  <h2 id="transport">3. Transport</h2>
+  <p>The client opens one TCP connection to the relay and keeps it open for the session. Either side may close it at any time.</p>
+  <p>TLS may wrap that TCP connection. It does not change the frames. Inside TLS, or on a bare socket, the bytes are the frames in <a href="#framing">section 4</a>. The reference server turns TLS on when it is given a certificate and a private key. The reference client turns TLS on when it is given that certificate, or the CA that signed it, and trusts nothing else. A TLS client cannot speak to a plain socket, and the reverse is also true.</p>
+  <p>Without TLS, anyone on the path can see who is connected, when frames are sent, and how large they are. Confidentiality of the message text comes from the seal in <a href="#sealed-payload">section 9</a> either way.</p>
+
+  <h2 id="framing">4. Framing</h2>
+  <p>A frame is a 4-byte big-endian length followed by that many bytes of message body.</p>
+  <pre><code> 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                      length (32 bits, BE)                     |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                        message body                           |
+|                       (length bytes)                          |</code></pre>
+  <ul>
+    <li><code>length</code> counts the body only. It does not count itself.</li>
+    <li><code>length</code> must be at most 1,048,576 (1 MiB, <code>MAX_FRAME_BYTES</code>). A larger value is an error. The body must not be allocated.</li>
+    <li>The body must be one message, encoded as in <a href="#encoding">section 5</a>.</li>
+    <li>A peer that closes before any byte of a frame has closed cleanly.</li>
+    <li>A peer that closes after some but not all of a header or a body has produced a truncated frame. That is an error.</li>
+    <li>A body that does not decode as one complete message is an error.</li>
+    <li>On any framing or decoding error the connection must be closed. No error message is required, because the frame itself could not be trusted.</li>
+  </ul>
+  <p>The smallest legal frame is a <code>hello</code> for version 0. Nine bytes:</p>
+  <pre><code>00 00 00 05  01  00 00 00 00</code></pre>
+  <p><code>00 00 00 05</code> is the length. <code>01</code> is the tag. <code>00 00 00 00</code> is the version.</p>
+
+  <h2 id="encoding">5. Body encoding</h2>
+  <p>There is no text encoding on the wire. A peer writes the bytes below. Multi-byte integers are big-endian. The body must be consumed exactly. Trailing bytes are an error.</p>
+  <table>
+    <thead><tr><th>Name</th><th>Layout</th></tr></thead>
+    <tbody>
+      <tr><td><code>u8</code>, <code>u32</code>, <code>u64</code></td><td>1, 4, or 8 bytes, big-endian</td></tr>
+      <tr><td><code>bytes32</code>, <code>bytes24</code>, <code>bytes64</code></td><td>Exactly 32, 24, or 64 raw bytes. No length in front.</td></tr>
+      <tr><td><code>string</code></td><td><code>u32</code> byte length, then that many UTF-8 bytes. The length is bytes, not characters. Invalid UTF-8 is an error.</td></tr>
+      <tr><td><code>blob</code></td><td><code>u32</code> byte length, then that many raw bytes.</td></tr>
+      <tr><td><code>flag</code></td><td>One byte. <code>0</code> means absent. <code>1</code> means the next field is present. Any other value is an error.</td></tr>
+    </tbody>
+  </table>
+  <p>The first byte of every body is the message tag:</p>
+  <table>
+    <thead><tr><th>Tag</th><th>Name</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><code>hello</code></td></tr>
+      <tr><td>2</td><td><code>hello_ok</code></td></tr>
+      <tr><td>3</td><td><code>hello_error</code></td></tr>
+      <tr><td>4</td><td><code>register</code></td></tr>
+      <tr><td>5</td><td><code>register_ok</code></td></tr>
+      <tr><td>6</td><td><code>register_error</code></td></tr>
+      <tr><td>7</td><td><code>lookup</code></td></tr>
+      <tr><td>8</td><td><code>lookup_result</code></td></tr>
+      <tr><td>9</td><td><code>resolve_key</code></td></tr>
+      <tr><td>10</td><td><code>resolve_key_result</code></td></tr>
+      <tr><td>11</td><td><code>list_users</code></td></tr>
+      <tr><td>12</td><td><code>user_list</code></td></tr>
+      <tr><td>13</td><td><code>send</code></td></tr>
+      <tr><td>14</td><td><code>send_ok</code></td></tr>
+      <tr><td>15</td><td><code>send_error</code></td></tr>
+      <tr><td>16</td><td><code>deliver</code></td></tr>
+      <tr><td>17</td><td><code>ack</code></td></tr>
+      <tr><td>18</td><td><code>sync</code></td></tr>
+      <tr><td>19</td><td><code>rotate</code></td></tr>
+      <tr><td>20</td><td><code>rotate_ok</code></td></tr>
+      <tr><td>21</td><td><code>rotate_error</code></td></tr>
+      <tr><td>22</td><td><code>register_challenge</code></td></tr>
+      <tr><td>23</td><td><code>register_finish</code></td></tr>
+    </tbody>
+  </table>
+  <p>An unknown tag is an error and closes the connection. Fields follow the tag in the order given for that message. A field is not tagged again.</p>
+
+  <h2 id="messages">6. Messages</h2>
+  <p>The first frame a client sends on a connection must be <code>hello</code>. Until the server has accepted it, any other client frame closes the connection.</p>
+  <table>
+    <thead><tr><th>Tag</th><th>Direction</th><th>Role</th></tr></thead>
+    <tbody>
+      <tr><td>1 <code>hello</code></td><td>C→S</td><td>Announce the protocol version. Must be first.</td></tr>
+      <tr><td>2 <code>hello_ok</code></td><td>S→C</td><td>Version accepted.</td></tr>
+      <tr><td>3 <code>hello_error</code></td><td>S→C</td><td>Version rejected. The server then closes.</td></tr>
+      <tr><td>4 <code>register</code></td><td>C→S</td><td>Ask to bind a username to a mailbox key and a signing key.</td></tr>
+      <tr><td>22 <code>register_challenge</code></td><td>S→C</td><td>Nonce and the relay's challenge key.</td></tr>
+      <tr><td>23 <code>register_finish</code></td><td>C→S</td><td>Signature and sealed nonce.</td></tr>
+      <tr><td>5 <code>register_ok</code></td><td>S→C</td><td>Binding accepted.</td></tr>
+      <tr><td>6 <code>register_error</code></td><td>S→C</td><td>Binding rejected.</td></tr>
+      <tr><td>7 <code>lookup</code></td><td>C→S</td><td>Ask for the keys of a username.</td></tr>
+      <tr><td>8 <code>lookup_result</code></td><td>S→C</td><td>Those keys, and the latest rotation if there is one.</td></tr>
+      <tr><td>9 <code>resolve_key</code></td><td>C→S</td><td>Ask for the username of a public key.</td></tr>
+      <tr><td>10 <code>resolve_key_result</code></td><td>S→C</td><td>That username, or none.</td></tr>
+      <tr><td>11 <code>list_users</code></td><td>C→S</td><td>Ask for every registered username.</td></tr>
+      <tr><td>12 <code>user_list</code></td><td>S→C</td><td>Those usernames.</td></tr>
+      <tr><td>13 <code>send</code></td><td>C→S</td><td>Queue an envelope for a recipient.</td></tr>
+      <tr><td>14 <code>send_ok</code></td><td>S→C</td><td>The envelope was queued.</td></tr>
+      <tr><td>15 <code>send_error</code></td><td>S→C</td><td>The envelope was not queued.</td></tr>
+      <tr><td>16 <code>deliver</code></td><td>S→C</td><td>An envelope from the recipient's queue.</td></tr>
+      <tr><td>17 <code>ack</code></td><td>C→S</td><td>The client has stored this id. Remove it from the queue.</td></tr>
+      <tr><td>18 <code>sync</code></td><td>C→S</td><td>Push every envelope still queued for this connection.</td></tr>
+      <tr><td>19 <code>rotate</code></td><td>C→S</td><td>Replace this connection's mailbox and signing keys.</td></tr>
+      <tr><td>20 <code>rotate_ok</code></td><td>S→C</td><td>The directory and queue now use the new keys.</td></tr>
+      <tr><td>21 <code>rotate_error</code></td><td>S→C</td><td>The rotation was rejected.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>6.1 Hello</h3>
+  <pre><code>hello:       tag=1  u32 version
+hello_ok:    tag=2
+hello_error: tag=3  string reason</code></pre>
+  <p><code>version</code> must equal <code>0</code>. On a match the server replies <code>hello_ok</code> and the connection is open. On a mismatch the server replies <code>hello_error</code> and closes. <code>reason</code> is human-readable and not parsed.</p>
+
+  <h3>6.2 Registration</h3>
+  <pre><code>register:            tag=4   string username  bytes32 public_key  bytes32 signing_key
+register_challenge:  tag=22  bytes32 nonce  bytes32 challenge_key
+register_finish:     tag=23  bytes24 box_nonce  blob ciphertext  bytes64 signature
+register_ok:         tag=5
+register_error:      tag=6   string reason</code></pre>
+  <p><code>register</code> asks to bind the username to those two public keys. It does not publish the binding by itself. <code>signing_key</code> must not be 32 zero bytes.</p>
+  <p>If the binding cannot be accepted no matter what the proof says, the relay replies <code>register_error</code> and attaches nothing. That happens when the username is already bound to a different mailbox key, when either key is already bound to a different username, or when a signing key is already set and this request names a different one.</p>
+  <p>Otherwise the relay remembers the request for this connection and replies <code>register_challenge</code>. <code>nonce</code> is 32 fresh bytes. <code>challenge_key</code> is the relay's long-term X25519 public key, used only for this proof.</p>
+  <p><code>register_finish</code> carries the proof:</p>
+  <ul>
+    <li><code>signature</code> is Ed25519 under <code>signing_key</code>. The signed bytes are <code>signet.register.v0</code> (18 bytes), one zero byte, the 32-byte <code>nonce</code>, the username as a <code>string</code>, the mailbox key, the signing key, and the invite as a <code>string</code>. The invite is the string the relay was started with. A relay with no invite uses the empty string. The invite is not a separate field on the wire.</li>
+    <li><code>box_nonce</code> and <code>ciphertext</code> are a <code>crypto_box</code> seal of that same 32-byte nonce, from the mailbox secret to <code>challenge_key</code>. The plaintext is the nonce and nothing else. The seal is the one in <a href="#sealed-payload">section 9</a>.</li>
+  </ul>
+  <p>The relay accepts when the signature verifies and the seal opens to the same nonce, and the directory rules still hold:</p>
+  <ul>
+    <li>The username, the mailbox key, and the signing key are all new.</li>
+    <li>This exact triple is already registered. Reconnecting repeats the proof.</li>
+    <li>The username is already registered to this mailbox key and the stored signing key is still 32 zero bytes. The signing key in this registration is stored.</li>
+  </ul>
+  <p>On success the relay publishes the directory entry, attaches this connection to the mailbox key, and replies <code>register_ok</code>. A later connection that registers the same mailbox key becomes the live connection for that key.</p>
+  <p>On failure the relay replies <code>register_error</code> and attaches nothing. A failed proof uses the reason <code>registration proof failed</code>. A directory conflict uses <code>username or key already registered</code>.</p>
+  <p>A second <code>register</code> on the same connection replaces the pending challenge.</p>
+  <p><code>register</code> is not required for <code>lookup</code>, <code>resolve_key</code>, or <code>list_users</code>. It is required before <code>send</code>, <code>ack</code>, <code>sync</code>, or <code>rotate</code> will do anything. Those four, received before a successful registration on this connection, are ignored. The server sends no reply.</p>
+
+  <h3>6.3 Directory queries</h3>
+  <pre><code>lookup:              tag=7   string username
+lookup_result:       tag=8   string username  flag [bytes32 key]  flag [bytes32 signing_key]  flag [bytes32 previous_key, bytes32 previous_signing, bytes64 signature]
+resolve_key:         tag=9   bytes32 key
+resolve_key_result:  tag=10  flag  [string username if flag is 1]
+list_users:          tag=11
+user_list:           tag=12  u32 count  string username × count</code></pre>
+  <p><code>lookup</code> of an unknown username returns three flags of <code>0</code>. <code>lookup</code> of a known username returns the mailbox key and the signing key, each behind a flag of <code>1</code>. The third flag is <code>1</code> only after a rotation, and then the body continues with the previous mailbox key, the previous signing key, and the 64-byte signature. A signing key of 32 zero bytes means unset. The reference client treats that lookup as not found.</p>
+  <p><code>resolve_key</code> of an unknown key returns a flag of <code>0</code>. <code>user_list</code> is every registered username. The reference server sorts them in byte order of the UTF-8 string.</p>
+  <p>These queries are not authenticated. The directory is public.</p>
+
+  <h3>6.4 Send</h3>
+  <pre><code>send:       tag=13  bytes32 to  envelope
+send_ok:    tag=14  string id
+send_error: tag=15  string id  string reason</code></pre>
+  <p><code>to</code> selects the queue. It must be a registered public key. Otherwise the server replies <code>send_error</code> with reason <code>recipient not found</code> and stores nothing. The <code>id</code> in <code>send_ok</code> and <code>send_error</code> is the envelope id.</p>
+
+  <h3>6.5 Envelope</h3>
+  <pre><code>string id
+bytes32 from
+bytes32 to
+u64 created_at
+bytes24 nonce
+blob ciphertext</code></pre>
+  <table>
+    <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>id</code></td><td>Opaque string chosen by the sender. ACK and deduplication use it. A sender must choose an id that does not collide with another envelope still sitting in that recipient's queue. The reference client uses a UUID version 4.</td></tr>
+      <tr><td><code>from</code></td><td>Sender public key. The server overwrites this with the public key registered on the sending connection before the envelope is stored or delivered. Clients must seal the payload to that same key.</td></tr>
+      <tr><td><code>to</code></td><td>Intended recipient. A conforming client sets this equal to the outer <code>send.to</code>. The server routes on the outer field and stores <code>envelope.to</code> unchanged.</td></tr>
+      <tr><td><code>created_at</code></td><td>Unix time in milliseconds, set by the sender. The server does not check it.</td></tr>
+      <tr><td><code>nonce</code></td><td>24 fresh random bytes. See <a href="#sealed-payload">section 9</a>.</td></tr>
+      <tr><td><code>ciphertext</code></td><td>Sealed plaintext. Opaque to the server.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>6.6 Deliver, ack, sync</h3>
+  <pre><code>deliver: tag=16  envelope
+ack:     tag=17  string id
+sync:    tag=18</code></pre>
+  <p><code>deliver</code> carries one queued envelope. <code>ack</code> names an id in the queue of the mailbox key attached to this connection. <code>sync</code> asks for a <code>deliver</code> of every envelope still in that queue.</p>
+
+  <h3>6.7 Rotation</h3>
+  <pre><code>rotate:        tag=19  bytes32 public_key  bytes32 signing_key  bytes64 signature
+rotate_ok:     tag=20
+rotate_error:  tag=21  string reason</code></pre>
+  <p><code>public_key</code> and <code>signing_key</code> are the new mailbox key and the new signing key. The signature is Ed25519 under the signing key currently stored for this connection.</p>
+  <p>The signed bytes are, in order:</p>
+  <ol>
+    <li>The 16 bytes <code>signet.rotate.v0</code>.</li>
+    <li>One zero byte.</li>
+    <li>The username, as a <code>string</code>.</li>
+    <li>The old mailbox key, the old signing key, the new mailbox key, and the new signing key. Four raw 32-byte values.</li>
+  </ol>
+  <p>The relay accepts the rotation only when all of these hold:</p>
+  <ul>
+    <li>This connection is registered.</li>
+    <li>The signature verifies under the stored signing key.</li>
+    <li>The new mailbox key differs from the old one, and the new signing key differs from the old one.</li>
+    <li>Neither new key is already bound to a different username.</li>
+  </ul>
+  <p>On success the relay points the username at the new keys, moves any queued envelopes from the old mailbox key to the new one, and attaches this connection to the new mailbox key. Later <code>ack</code> and <code>sync</code> on this connection name that new key. <code>rotate_ok</code> is sent after the move. The envelopes themselves stay sealed to the old mailbox key. The reference client keeps the previous mailbox secret until the next rotation, and it does not ack a deliver it could not store.</p>
+  <p>On failure the relay sends <code>rotate_error</code> and changes nothing. <code>reason</code> is human-readable.</p>
+  <p>A later <code>lookup</code> returns the previous keys and this signature when the third flag is <code>1</code>. A contact who pinned that previous signing key can verify the statement. Verification does not by itself authorize use of the new keys. The contact compares the new fingerprints out of band. A change that does not verify under the pinned signing key is not a rotation.</p>
+
+  <h2 id="delivery">7. Delivery</h2>
+  <blockquote>
+    <p>An envelope enters the recipient's queue when <code>send</code> is accepted. It leaves when that recipient acks its id, or when the relay expires it. A rotation moves the still-queued envelopes onto the new mailbox key. It does not delete them.</p>
+  </blockquote>
+  <p>On an accepted <code>send</code> the relay does both of these, in this order:</p>
+  <ol>
+    <li>Append the envelope to the recipient's queue.</li>
+    <li>If that recipient has a live connection, also write one <code>deliver</code> for it.</li>
+  </ol>
+  <p>The queued copy remains after the push. A connection that dies between <code>deliver</code> and <code>ack</code> does not lose the envelope.</p>
+  <p><code>sync</code> writes a <code>deliver</code> for each envelope currently in the caller's queue and removes none of them. <code>ack</code> removes every queued envelope for that recipient whose <code>id</code> is equal to the ack'd id. An ack for an unknown id is ignored.</p>
+  <p>The relay may deliver the same envelope more than once. A client must treat <code>id</code> as idempotent: storing an envelope it has already stored is a success, and it still must ack. The reference client does this with an insert that ignores a repeated id.</p>
+  <p>A client must ack only after the plaintext has been stored somewhere the client can read it again after a restart. Acknowledging before that store is what loses mail.</p>
+  <p>A client should send <code>sync</code> after every successful registration on a new connection, including a reconnect.</p>
+  <p>The relay may drop a queued envelope after a finite time. The reference server drops envelopes 7 days after they were queued, and scans for them about once a minute. It writes the queue to disk beside the username directory by replacing the file, and loads envelopes that are still inside the TTL when it starts again. Acknowledged envelopes are not kept.</p>
+
+  <h2 id="relay">8. What the relay may do with an envelope</h2>
+  <p>The relay may read every field of the envelope. It must not be required to understand <code>ciphertext</code>. It cannot produce a <code>deliver</code> that the recipient will accept as coming from a registered sender unless it can seal to that sender's secret key, which the relay does not have. It can drop, delay, replay, and reorder. Clients recover from replay by the <code>id</code> rule and from loss of the TCP connection by <code>sync</code>.</p>
+
+  <h2 id="sealed-payload">9. Sealed payload</h2>
+  <p><code>ciphertext</code> and <code>nonce</code> are the body encryption. This is normative for clients that want to read each other's mail. The relay does not implement it.</p>
+  <p>The construction is RustCrypto <code>crypto_box::ChaChaBox</code> (<code>crypto_box</code> 0.9 with the <code>chacha20</code> feature):</p>
+  <ol>
+    <li>The sender computes <code>shared = X25519(sender_secret, recipient_public)</code>. The recipient computes the same 32 bytes as <code>X25519(recipient_secret, sender_public)</code>. <code>sender_public</code> is the <code>from</code> the server stored.</li>
+    <li><code>box_key = HChaCha20(shared, 16 zero bytes)</code>, 10-round HChaCha20 used as a key derivation.</li>
+    <li>Split the 24-byte <code>nonce</code> into <code>prefix = nonce[0..16]</code> and <code>suffix = nonce[16..24]</code>.</li>
+    <li><code>subkey = HChaCha20(box_key, prefix)</code>, again 10-round HChaCha20.</li>
+    <li>Run ChaCha20 (20 rounds) with key <code>subkey</code> and 8-byte IV <code>suffix</code>. The first 32 bytes of keystream are the Poly1305 key and are not applied to the plaintext. The rest of the keystream encrypts the plaintext.</li>
+    <li>The Poly1305 tag is computed over the ciphertext only, with no padding and no associated data. Associated data must be empty.</li>
+    <li><code>Envelope.ciphertext</code> is the 16-byte tag followed by the encrypted plaintext. The nonce is not prefixed to the ciphertext. It travels in <code>nonce</code>.</li>
+  </ol>
+  <p>A fresh <code>nonce</code> must be used for every seal under the same pair of long-term keys. The nonce is public.</p>
+  <p>Opening recomputes <code>shared</code> from the recipient's secret and <code>envelope.from</code>, then checks the tag. A bad tag must cause the client to discard the envelope. The reference client does not ack a frame it cannot open, so the relay will offer it again until the TTL.</p>
+  <p>This seal proves the sender holds the secret for <code>from</code>. It does not hide the history from someone who later obtains either long-term secret and a copy of the frame. That is the forward-secrecy limit of version 0. Version 0 does not define ratchets, sessions, or per-message keys.</p>
+
+  <h2 id="versioning">10. Versioning</h2>
+  <p><code>PROTOCOL_VERSION</code> is <code>0</code>. A breaking change to framing, to the body layout, to the delivery rule, or to the seal must increment it. A <code>hello</code> whose version is not <code>0</code> is rejected.</p>
+
+  <h2 id="limits">11. Limits</h2>
+  <table>
+    <thead><tr><th>Limit</th><th>Value</th></tr></thead>
+    <tbody>
+      <tr><td>Maximum frame body</td><td>1,048,576 bytes</td></tr>
+      <tr><td>Public key</td><td>32 bytes</td></tr>
+      <tr><td>Nonce</td><td>24 bytes</td></tr>
+      <tr><td>Authentication tag</td><td>16 bytes, prepended to <code>ciphertext</code></td></tr>
+      <tr><td>Protocol version</td><td>0</td></tr>
+    </tbody>
+  </table>
+  <p>Ciphertext is raw bytes inside the frame, so a message can use almost the whole mebibyte. One message is one frame. Version 0 has no chunking.</p>
+
+  <h2 id="out-of-scope">12. Out of scope</h2>
+  <ul>
+    <li>The passphrase, Argon2id wrapping, and the local storage key that seals <code>signet.db</code>.</li>
+    <li>Whether a client pins keys and asks a person before trusting a change. The reference client does. The relay does not.</li>
+    <li>WebSocket, or any framing besides the length prefix. TLS wraps the TCP connection and does not replace the frame.</li>
+    <li>Multi-device copies of one identity.</li>
+    <li>Expiry of messages after they have been acknowledged.</li>
+  </ul>
+</main>
+</div>
+</div>
+<footer class="site">
+  <a href="index.html">Signet</a> · <a href="introduction.html">Introduction</a>
+</footer>
+</body>
+</html>

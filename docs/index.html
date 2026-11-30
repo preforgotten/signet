@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signet</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<nav class="site">
+  <a class="brand" href="index.html" aria-current="page">Signet</a>
+  <a href="introduction.html">Introduction</a>
+  <a href="spec.html">Specification</a>
+</nav>
+<header class="top">
+  <p class="kicker">Version 0</p>
+  <h1>Signet</h1>
+  <p class="lede">A small protocol for sealed messages. The relay carries the envelopes. It cannot read them.</p>
+</header>
+<main>
+  <div class="cards">
+    <a class="card" href="introduction.html">
+      <h2>Introduction to Signet</h2>
+      <p>Three keys, one message from Alice to Bob, and what happens when a key changes.</p>
+    </a>
+    <a class="card" href="spec.html">
+      <h2>Specification</h2>
+      <p>Version 0. The frames, the messages, the registration proof, and the seal.</p>
+    </a>
+  </div>
+  <p>Signet Chat is the first application built on Signet. A person keeps a mailbox key for sealing, a signing key for replacing that mailbox key, and a storage key that never leaves their computer.</p>
+</main>
+<footer class="site">
+  The normative text is the <a href="spec.html">specification</a>. The same words are kept in the repository as <code>docs/protocol.md</code>.
+</footer>
+</body>
+</html>

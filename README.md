@@ -2,7 +2,7 @@
 
 Signet Chat is the first application built on Signet, a small end-to-end encrypted relay protocol for a few friends. One relay moves sealed messages. It cannot read them. Each person keeps their own history on their own machine.
 
-Signet is version 0. The byte-level rules are in [`docs/protocol.md`](docs/protocol.md). A walk-through of the same design is [`docs/protocol.html`](docs/protocol.html).
+Signet is version 0. The site in [`docs/`](docs/index.html) is the homepage, the [introduction](docs/introduction.html), and the [specification](docs/spec.html). [`docs/protocol.md`](docs/protocol.md) is the same specification in the repository. GitHub Pages can serve the `docs` folder on `main`.
 
 ## The picture
 

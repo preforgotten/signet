@@ -1,6 +1,6 @@
 # Signet
 
-**Version 0.** This document is normative for the bytes a Signet client and a Signet relay exchange. Signet Chat is the first application. The code that implements the wire format is the `signet-protocol` crate (`crates/protocol`). [`protocol.html`](protocol.html) teaches the same version.
+**Version 0.** This document is normative for the bytes a Signet client and a Signet relay exchange. Signet Chat is the first application. The code that implements the wire format is the `signet-protocol` crate (`crates/protocol`). The site pages are [`index.html`](index.html), [`introduction.html`](introduction.html), and [`spec.html`](spec.html). This file is the same specification as the site page.
 
 The words **must**, **must not**, and **may** apply to implementations that claim conformance with version 0.
 
