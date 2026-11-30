@@ -1,0 +1,11 @@
+[package]
+name = "signet-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "End-to-end tests for Signet Chat and the Signet relay"
+
+[dependencies]
+libc = "0.2"
+rcgen = "0.13"

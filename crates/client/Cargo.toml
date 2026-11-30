@@ -1,28 +1,32 @@
 [package]
-name = "echat-client"
+name = "signet-chat"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "echat-client"
+name = "signet-chat"
 path = "src/main.rs"
 
 [dependencies]
-echat-common = { path = "../common" }
+signet-common = { path = "../common" }
+signet-protocol = { path = "../protocol" }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
-futures-util = "0.3"
 anyhow = "1"
 crypto_box = { workspace = true }
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
 zeroize = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }

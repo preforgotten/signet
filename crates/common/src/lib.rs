@@ -1,13 +1,14 @@
-//! Shared wire protocol, crypto helpers, and key storage for echat.
+//! Cryptographic identities, sealed messages, and local paths for Signet Chat.
 //!
-//! The server only ever sees ciphertext envelopes; all plaintext handling
-//! happens client-side. See `protocol` for the wire format and `crypto` for
-//! the sealed-box construction described in the design.
+//! The wire protocol lives in `signet-protocol`. This crate holds the
+//! mailbox and storage keys, and the `crypto_box` seal used inside an
+//! envelope. The server never sees plaintext.
 
 pub mod crypto;
+pub mod enroll;
 pub mod keys;
 pub mod paths;
-pub mod protocol;
+pub mod rotate;
 pub mod util;
 
 /// A convenience alias for a boxed error used across the crates.

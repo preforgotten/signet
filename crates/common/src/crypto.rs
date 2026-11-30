@@ -15,7 +15,7 @@
 //! key). The random per-message nonce prevents nonce reuse between the same
 //! two users.
 //!
-//! Tradeoff (accepted for v1): because the shared secret is derived from
+//! Tradeoff (accepted for v0): because the shared secret is derived from
 //! long-term keys, an attacker who later leaks a user's long-term private
 //! key could decrypt previously recorded messages. This is the forward-
 //! secrecy gap we deferred; a Double Ratchet would close it later.
@@ -86,11 +86,81 @@ pub fn open(
     Ok(Zeroizing::new(plaintext))
 }
 
-/// A short fingerprint of a public key, for out-of-band verification.
-/// Displayed as hex so users can compare it with a friend.
-pub fn fingerprint(pk: &PublicKey) -> String {
+/// Prefix on a message body stored under the local storage key.
+///
+/// Rows without a storage prefix are legacy plaintext and are sealed on open.
+pub const STORAGE_PREFIX: &str = "signet.v1.";
+
+/// Earlier spelling of [`STORAGE_PREFIX`], still opened so old databases work.
+const LEGACY_STORAGE_PREFIX: &str = "echat.v1.";
+
+/// Whether `body` is already a storage ciphertext.
+pub fn is_storage_body(body: &str) -> bool {
+    body.starts_with(STORAGE_PREFIX) || body.starts_with(LEGACY_STORAGE_PREFIX)
+}
+
+/// Seal `plaintext` under the local storage key (XChaCha20-Poly1305).
+///
+/// The result is what `signet.db` stores. It is a different box from the wire
+/// envelope: the mailbox key is not an input, so a leaked mailbox private
+/// key, or the other party's key, cannot open it.
+pub fn seal_storage(plaintext: &[u8], key: &[u8; 32]) -> Result<String, StorageError> {
+    use chacha20poly1305::aead::Aead;
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+
+    let mut nonce = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce);
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let ciphertext = cipher
+        .encrypt(XNonce::from_slice(&nonce), plaintext)
+        .map_err(|_| StorageError::Encrypt)?;
+
+    let mut blob = Vec::with_capacity(nonce.len() + ciphertext.len());
+    blob.extend_from_slice(&nonce);
+    blob.extend_from_slice(&ciphertext);
+    Ok(format!(
+        "{STORAGE_PREFIX}{}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, blob)
+    ))
+}
+
+/// Open a body produced by [`seal_storage`].
+pub fn open_storage(stored: &str, key: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    use chacha20poly1305::aead::Aead;
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+
+    let encoded = stored
+        .strip_prefix(STORAGE_PREFIX)
+        .or_else(|| stored.strip_prefix(LEGACY_STORAGE_PREFIX))
+        .ok_or(StorageError::Format)?;
+    let blob = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+        .map_err(|_| StorageError::Format)?;
+    if blob.len() < 24 {
+        return Err(StorageError::Format);
+    }
+    let (nonce, ciphertext) = blob.split_at(24);
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let plaintext = cipher
+        .decrypt(XNonce::from_slice(nonce), ciphertext)
+        .map_err(|_| StorageError::Decrypt)?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+/// Failure to seal or open a locally stored message body.
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("storage encryption failed")]
+    Encrypt,
+    #[error("stored message is not storage ciphertext")]
+    Format,
+    #[error("stored message failed to decrypt")]
+    Decrypt,
+}
+
+/// A short fingerprint of a 32-byte key, for out-of-band verification.
+pub fn fingerprint_bytes(bytes: &[u8; 32]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(pk.as_bytes());
+    hasher.update(bytes);
     let digest = hasher.finalize();
     // First 8 bytes, hex-encoded, colon-separated for readability.
     digest[..8]
@@ -98,6 +168,11 @@ pub fn fingerprint(pk: &PublicKey) -> String {
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
         .join(":")
+}
+
+/// A short fingerprint of an X25519 public key.
+pub fn fingerprint(pk: &PublicKey) -> String {
+    fingerprint_bytes(pk.as_bytes())
 }
 
 #[cfg(test)]
@@ -136,5 +211,16 @@ mod tests {
         let mut sealed = seal(b"secret", &bob.public_key(), &alice).expect("seal");
         sealed.ciphertext[0] ^= 0xff;
         assert!(open(&sealed, &bob).is_err());
+    }
+
+    #[test]
+    fn storage_roundtrip_and_wrong_key() {
+        let key = [7u8; 32];
+        let stored = seal_storage(b"hello on disk", &key).expect("seal storage");
+        assert!(stored.starts_with(STORAGE_PREFIX));
+        assert!(!stored.contains("hello"));
+        let opened = open_storage(&stored, &key).expect("open storage");
+        assert_eq!(opened.as_slice(), b"hello on disk");
+        assert!(open_storage(&stored, &[9u8; 32]).is_err());
     }
 }

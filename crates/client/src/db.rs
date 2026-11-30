@@ -1,9 +1,9 @@
 //! Local message store backed by SQLite.
 //!
 //! All conversations are persisted locally so the server doesn't need to
-//! remember history. The private key itself lives in the identity file
-//! (encrypted at rest); this store holds decrypted message history on the
-//! client's own machine.
+//! remember history. Message bodies are sealed under the storage key before
+//! they are written. The mailbox private key and the storage key both live
+//! in the identity file, wrapped by the passphrase.
 //!
 //! The **public key is the identity**: messages are stored by the sender's
 //! and recipient's public keys (hex-encoded). Usernames are resolved via a
@@ -14,10 +14,25 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
+use zeroize::Zeroizing;
+
+use signet_common::crypto;
 
 /// Encode a 32-byte public key as a hex string for storage.
 pub fn key_hex(key: &[u8; 32]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_key(hex_key: &str) -> Result<[u8; 32]> {
+    if hex_key.len() != 64 {
+        anyhow::bail!("bad key in pin store");
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex_key[i * 2..i * 2 + 2], 16)
+            .context("bad key in pin store")?;
+    }
+    Ok(out)
 }
 
 /// A single stored message. `from`/`to` are hex-encoded public keys.
@@ -45,14 +60,21 @@ pub struct Conversation {
     pub count: u64,
 }
 
+/// Shown when a stored body cannot be opened with this storage key.
+const UNREADABLE: &str = "[unable to decrypt]";
+
 /// The local message store.
 pub struct Store {
     conn: Mutex<Connection>,
+    storage_key: Zeroizing<[u8; 32]>,
 }
 
 impl Store {
     /// Open (creating if needed) the SQLite store at `path`.
-    pub fn open(path: &Path) -> Result<Self> {
+    ///
+    /// `storage_key` seals every body. Existing plaintext rows, from before
+    /// local history was sealed, are sealed with it on this open.
+    pub fn open(path: &Path, storage_key: &[u8; 32]) -> Result<Self> {
         let conn = Connection::open(path).context("open local store")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS messages (
@@ -66,11 +88,18 @@ impl Store {
             CREATE TABLE IF NOT EXISTS contacts (
                 key TEXT PRIMARY KEY,
                 username TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pins (
+                username TEXT PRIMARY KEY,
+                public_key TEXT NOT NULL,
+                signing_key TEXT NOT NULL
             );",
         )
         .context("create tables")?;
+        seal_legacy_bodies(&conn, storage_key)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            storage_key: Zeroizing::new(*storage_key),
         })
     }
 
@@ -78,11 +107,12 @@ impl Store {
     pub fn save_outgoing(&self, from: &str, to: &str, body: &str) -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now().timestamp_millis() as u64;
+        let stored = seal_body(body, &self.storage_key)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO messages (id, from_key, to_key, body, created_at, outgoing)
              VALUES (?1, ?2, ?3, ?4, ?5, 1)",
-            rusqlite::params![id, from, to, body, now],
+            rusqlite::params![id, from, to, stored, now],
         )
         .context("save outgoing message")?;
         Ok(())
@@ -97,12 +127,13 @@ impl Store {
         body: &str,
         created_at: u64,
     ) -> Result<bool> {
+        let stored = seal_body(body, &self.storage_key)?;
         let conn = self.conn.lock().unwrap();
         let inserted = conn
             .execute(
                 "INSERT OR IGNORE INTO messages (id, from_key, to_key, body, created_at, outgoing)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-                rusqlite::params![id, from, to, body, created_at],
+                rusqlite::params![id, from, to, stored, created_at],
             )
             .context("save incoming message")?;
         Ok(inserted > 0)
@@ -130,6 +161,61 @@ impl Store {
         Ok(rows.next().transpose()?)
     }
 
+    /// The mailbox and signing keys pinned for a username, if any.
+    pub fn pin(&self, username: &str) -> Result<Option<([u8; 32], [u8; 32])>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT public_key, signing_key FROM pins WHERE username = ?1")
+            .context("prepare pin query")?;
+        let mut rows = stmt.query_map(rusqlite::params![username], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        let (public_hex, signing_hex) = row.context("read pin")?;
+        Ok(Some((
+            parse_key(&public_hex)?,
+            parse_key(&signing_hex)?,
+        )))
+    }
+
+    /// Remember the keys confirmed for a username.
+    pub fn set_pin(&self, username: &str, public_key: &[u8; 32], signing_key: &[u8; 32]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pins (username, public_key, signing_key) VALUES (?1, ?2, ?3)
+             ON CONFLICT(username) DO UPDATE SET public_key = excluded.public_key, signing_key = excluded.signing_key",
+            rusqlite::params![username, key_hex(public_key), key_hex(signing_key)],
+        )
+        .context("save pin")?;
+        Ok(())
+    }
+
+    /// Point local history at a contact's new mailbox key.
+    pub fn rebind_partner(&self, old_hex: &str, new_hex: &str, username: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET from_key = ?1 WHERE from_key = ?2",
+            rusqlite::params![new_hex, old_hex],
+        )
+        .context("rebind sender key")?;
+        conn.execute(
+            "UPDATE messages SET to_key = ?1 WHERE to_key = ?2",
+            rusqlite::params![new_hex, old_hex],
+        )
+        .context("rebind recipient key")?;
+        conn.execute("DELETE FROM contacts WHERE key = ?1", rusqlite::params![old_hex])
+            .context("drop old contact")?;
+        conn.execute(
+            "INSERT INTO contacts (key, username) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET username = excluded.username",
+            rusqlite::params![new_hex, username],
+        )
+        .context("save rebound contact")?;
+        Ok(())
+    }
+
     /// List recent messages, newest first.
     pub fn recent(&self, limit: usize) -> Result<Vec<StoredMessage>> {
         let conn = self.conn.lock().unwrap();
@@ -139,12 +225,14 @@ impl Store {
                  FROM messages ORDER BY created_at DESC LIMIT ?1",
             )
             .context("prepare recent query")?;
+        let key = self.storage_key.clone();
         let rows = stmt
             .query_map(rusqlite::params![limit as i64], |row| {
+                let stored: String = row.get(3)?;
                 Ok(StoredMessage {
                     from: row.get(1)?,
                     to: row.get(2)?,
-                    body: row.get(3)?,
+                    body: open_body(&stored, &key),
                     created_at: row.get(4)?,
                     outgoing: row.get::<_, i64>(5)? != 0,
                 })
@@ -169,12 +257,14 @@ impl Store {
                  ORDER BY created_at ASC LIMIT ?3",
             )
             .context("prepare history query")?;
+        let key = self.storage_key.clone();
         let rows = stmt
             .query_map(rusqlite::params![me_key, partner_key, limit as i64], |row| {
+                let stored: String = row.get(3)?;
                 Ok(StoredMessage {
                     from: row.get(1)?,
                     to: row.get(2)?,
-                    body: row.get(3)?,
+                    body: open_body(&stored, &key),
                     created_at: row.get(4)?,
                     outgoing: row.get::<_, i64>(5)? != 0,
                 })
@@ -203,12 +293,14 @@ impl Store {
                  FROM messages ORDER BY created_at ASC",
             )
             .context("prepare conversations query")?;
+        let key = self.storage_key.clone();
         let rows = stmt
             .query_map([], |row| {
+                let stored: String = row.get(2)?;
                 Ok(StoredMessage {
                     from: row.get(0)?,
                     to: row.get(1)?,
-                    body: row.get(2)?,
+                    body: open_body(&stored, &key),
                     created_at: row.get(3)?,
                     outgoing: row.get::<_, i64>(4)? != 0,
                 })
@@ -239,5 +331,100 @@ impl Store {
         let mut out: Vec<Conversation> = by_partner.into_values().collect();
         out.sort_by_key(|c| std::cmp::Reverse(c.last_at));
         Ok(out)
+    }
+}
+
+/// Seal a plaintext body for a `messages.body` column.
+fn seal_body(body: &str, key: &[u8; 32]) -> Result<String> {
+    crypto::seal_storage(body.as_bytes(), key).context("encrypt message for local store")
+}
+
+/// Open a stored body. A failure becomes a visible placeholder so one bad
+/// row does not hide the rest of the history.
+fn open_body(stored: &str, key: &[u8; 32]) -> String {
+    match crypto::open_storage(stored, key) {
+        Ok(plain) => String::from_utf8(plain.to_vec()).unwrap_or_else(|_| UNREADABLE.to_string()),
+        Err(_) => UNREADABLE.to_string(),
+    }
+}
+
+/// Seal rows written before local history used the storage key.
+fn seal_legacy_bodies(conn: &Connection, key: &[u8; 32]) -> Result<()> {
+    let mut stmt = conn
+        .prepare("SELECT id, body FROM messages")
+        .context("prepare legacy message scan")?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .context("scan legacy messages")?;
+    let mut pending = Vec::new();
+    for row in rows {
+        let (id, body) = row.context("read legacy message")?;
+        if !crypto::is_storage_body(&body) {
+            pending.push((id, body));
+        }
+    }
+    drop(stmt);
+    for (id, body) in pending {
+        let stored = seal_body(&body, key)?;
+        conn.execute(
+            "UPDATE messages SET body = ?1 WHERE id = ?2",
+            rusqlite::params![stored, id],
+        )
+        .context("seal legacy message")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_holds_ciphertext_and_legacy_rows_are_sealed() {
+        let dir = std::env::temp_dir().join(format!("echat-db-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("signet.db");
+        let key = [7u8; 32];
+
+        let store = Store::open(&path, &key).unwrap();
+        store.save_outgoing("aa", "bb", "hello secret").unwrap();
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let stored: String = conn
+            .query_row("SELECT body FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert!(stored.starts_with(crypto::STORAGE_PREFIX));
+        assert!(!stored.contains("hello secret"));
+        conn.execute(
+            "INSERT INTO messages (id, from_key, to_key, body, created_at, outgoing)
+             VALUES ('legacy', 'bb', 'aa', 'old plaintext', 1, 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path, &key).unwrap();
+        let recent = store.recent(10).unwrap();
+        let bodies: Vec<&str> = recent.iter().map(|m| m.body.as_str()).collect();
+        assert!(bodies.contains(&"hello secret"));
+        assert!(bodies.contains(&"old plaintext"));
+
+        let raw = Connection::open(&path).unwrap();
+        let mut stmt = raw.prepare("SELECT body FROM messages").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        for row in rows {
+            let body = row.unwrap();
+            assert!(body.starts_with(crypto::STORAGE_PREFIX));
+            assert!(!body.contains("old plaintext"));
+        }
+        drop(stmt);
+        drop(raw);
+
+        let wrong = Store::open(&path, &[9u8; 32]).unwrap();
+        let hidden = wrong.recent(10).unwrap();
+        assert!(hidden.iter().all(|m| m.body == UNREADABLE));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

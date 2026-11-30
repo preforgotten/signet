@@ -2,8 +2,8 @@
 //!
 //! The client encrypts each message with the recipient's public key using
 //! the sealed-box construction, wraps it in an `Envelope`, and hands it to
-//! the server. Incoming envelopes are decrypted with our private key and
-//! stored locally.
+//! the server over a length-prefixed TCP frame. Incoming envelopes are
+//! decrypted with our private key and stored locally.
 //!
 //! The **public key is the identity**: envelopes are routed by key, and
 //! messages are stored by key. Usernames are resolved to keys on the way out
@@ -13,146 +13,385 @@
 //! task owns the socket and handles both incoming deliveries and outgoing
 //! sends (driven by messages on a channel from the main loop).
 
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use crypto_box::PublicKey;
-use futures_util::{SinkExt, StreamExt};
+use crypto_box::{PublicKey, SecretKey};
+use ed25519_dalek::SigningKey;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::warn;
 
-use echat_common::crypto;
-use echat_common::keys::Identity;
-use echat_common::protocol::{self, Envelope, Message, PROTOCOL_VERSION};
+use signet_common::crypto;
+use signet_common::enroll;
+use signet_common::keys::Identity;
+use signet_common::rotate;
+use signet_protocol::{self, Envelope, Message, Rotation, PROTOCOL_VERSION};
 
 use crate::db::{key_hex, Store};
 
-/// A connected WebSocket stream.
-pub type Conn = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
 /// Commands the main loop sends to the reader task.
 pub enum ClientMsg {
-    /// Send a message to a recipient (by username; resolved to a key).
-    Send { recipient: String, body: String },
+    /// Send a message. The key was already checked against the local pin.
+    Send {
+        recipient: String,
+        recipient_key: [u8; 32],
+        body: String,
+    },
+}
+
+/// A directory entry returned by lookup.
+pub struct FoundUser {
+    pub public_key: [u8; 32],
+    pub signing_key: [u8; 32],
+    pub rotation: Option<Rotation>,
+}
+
+/// Accept `host:port`. A leading `ws://` or `wss://` is stripped so an old
+/// default still reaches the relay.
+/// Where the relay is, and the certificate that authenticates it.
+///
+/// `tls_cert` is the relay's PEM certificate, or the CA that signed it.
+/// It is the only trust anchor. When it is absent the socket is plain TCP.
+#[derive(Clone)]
+pub struct Relay {
+    pub addr: String,
+    pub tls_cert: Option<PathBuf>,
+    /// Invite the relay requires. Empty when the relay has none.
+    pub invite: String,
+}
+
+/// A connected socket, plain or TLS. The frames on it are the same either way.
+enum Conn {
+    Plain(TcpStream),
+    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Conn::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Conn::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Conn::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Conn::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Conn::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Conn::Tls(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Conn::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Conn::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+fn relay_addr(server: &str) -> &str {
+    let server = server.trim();
+    server
+        .strip_prefix("ws://")
+        .or_else(|| server.strip_prefix("wss://"))
+        .unwrap_or(server)
+}
+
+async fn connect_io(relay: &Relay) -> Result<Conn> {
+    let addr = relay_addr(&relay.addr);
+    let stream = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("failed to connect to {addr}"))?;
+    let _ = stream.set_nodelay(true);
+    if let Some(cert) = &relay.tls_cert {
+        let tls = tls_connect(stream, addr, cert).await?;
+        Ok(Conn::Tls(tls))
+    } else {
+        Ok(Conn::Plain(stream))
+    }
+}
+
+async fn tls_connect(
+    stream: TcpStream,
+    addr: &str,
+    cert_path: &Path,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let certs = load_certs(cert_path)?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in certs {
+        roots
+            .add(cert)
+            .with_context(|| format!("trust anchor in {}", cert_path.display()))?;
+    }
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("tls protocol versions")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = server_name(addr)?;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    connector
+        .connect(name, stream)
+        .await
+        .context("tls handshake")
+}
+
+fn server_name(addr: &str) -> Result<rustls::pki_types::ServerName<'static>> {
+    let host = addr
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(addr)
+        .trim_matches(['[', ']']);
+    rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| anyhow::anyhow!("relay host '{host}' is not a DNS name or IP address: {e}"))
+}
+
+fn load_certs(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = std::io::BufReader::new(file);
+    rustls_pemfile::certs(&mut reader)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("read certificates from {}", path.display()))
+}
+
+/// Version handshake. Must be the first exchange on a new connection.
+async fn handshake<S>(stream: &mut S) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_frame(
+        stream,
+        &Message::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .await
+    .context("send hello")?;
+    match read_frame(stream).await.context("read hello")? {
+        Some(Message::HelloOk) => Ok(()),
+        Some(Message::HelloError { reason }) => anyhow::bail!("handshake rejected: {reason}"),
+        Some(_) => anyhow::bail!("unexpected handshake response"),
+        None => anyhow::bail!("connection closed during handshake"),
+    }
 }
 
 /// Connect to the relay, perform the version handshake, and register.
-pub async fn connect(server: &str, id: &Identity) -> Result<Conn> {
-    let (ws, _) = tokio_tungstenite::connect_async(server)
-        .await
-        .with_context(|| format!("failed to connect to {server}"))?;
-    let (mut sink, mut stream) = ws.split();
+async fn connect(relay: &Relay, id: &Identity) -> Result<Conn> {
+    let mut stream = connect_io(relay).await?;
+    handshake(&mut stream).await?;
 
-    // Version handshake.
-    handshake(&mut sink, &mut stream).await?;
-
-    // Register.
-    let reg = Message::Register {
-        username: id.username.clone(),
-        public_key: id.public_key.to_bytes(),
-    };
-    sink.send(ws_text(reg)).await.context("send register")?;
-
-    // Reunite the split halves so the caller can use the full stream.
-    sink.reunite(stream).context("reunite websocket")
+    prove_registration(&mut stream, relay, id).await?;
+    Ok(stream)
 }
 
-/// Perform the version handshake on an already-connected socket.
-async fn handshake(
-    sink: &mut futures_util::stream::SplitSink<Conn, WsMessage>,
-    stream: &mut futures_util::stream::SplitStream<Conn>,
-) -> Result<()> {
-    sink.send(ws_text(Message::Hello {
-        version: PROTOCOL_VERSION,
-    }))
-    .await
-    .context("send hello")?;
-    match stream.next().await {
-        Some(Ok(WsMessage::Text(text))) => match protocol::from_wire(&text)? {
-            Message::HelloOk => Ok(()),
-            Message::HelloError { reason } => anyhow::bail!("handshake rejected: {reason}"),
-            _ => anyhow::bail!("unexpected handshake response"),
+/// Send `register` and answer the challenge. Returns after `register_ok`.
+async fn prove_registration<S>(stream: &mut S, relay: &Relay, id: &Identity) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mailbox = id.public_key.to_bytes();
+    write_frame(
+        stream,
+        &Message::Register {
+            username: id.username.clone(),
+            public_key: mailbox,
+            signing_key: id.signing_public,
         },
-        _ => anyhow::bail!("connection closed during handshake"),
+    )
+    .await
+    .context("send register")?;
+    while let Some(msg) = read_frame(stream).await? {
+        match msg {
+            Message::RegisterChallenge {
+                nonce,
+                challenge_key,
+            } => {
+                let signature = enroll::sign(
+                    &id.signing_key,
+                    &id.username,
+                    &mailbox,
+                    &id.signing_public,
+                    &nonce,
+                    &relay.invite,
+                );
+                let (box_nonce, ciphertext) =
+                    enroll::seal_challenge(&id.secret_key, &challenge_key, &nonce)
+                        .context("seal registration challenge")?;
+                write_frame(
+                    stream,
+                    &Message::RegisterFinish {
+                        box_nonce,
+                        ciphertext,
+                        signature,
+                    },
+                )
+                .await
+                .context("send registration proof")?;
+            }
+            Message::RegisterOk => return Ok(()),
+            Message::RegisterError { reason } => anyhow::bail!("registration failed: {reason}"),
+            _ => {}
+        }
     }
+    anyhow::bail!("connection closed before registration completed")
 }
 
 /// Register with the relay (one-shot, used by the `register` command).
-pub async fn register(server: &str, id: &Identity) -> Result<()> {
-    let conn = connect(server, id).await?;
-    // Wait for the RegisterOk / RegisterError response.
-    let mut stream = conn.split().1;
-    while let Some(Ok(msg)) = stream.next().await {
-        if let WsMessage::Text(text) = msg {
-            match protocol::from_wire(&text)? {
-                Message::RegisterOk => return Ok(()),
-                Message::RegisterError { reason } => anyhow::bail!("registration failed: {reason}"),
-                _ => {}
-            }
-        }
-    }
-    anyhow::bail!("connection closed before registration response")
+pub async fn register(relay: &Relay, id: &Identity) -> Result<()> {
+    connect(relay, id).await?;
+    Ok(())
 }
 
-/// Look up a user's public key on the relay.
-pub async fn lookup(server: &str, username: &str) -> Result<Option<[u8; 32]>> {
-    let (ws, _) = tokio_tungstenite::connect_async(server)
-        .await
-        .with_context(|| format!("failed to connect to {server}"))?;
-    let (mut sink, mut stream) = ws.split();
-    handshake(&mut sink, &mut stream).await?;
-    sink.send(ws_text(Message::Lookup {
-        username: username.to_string(),
-    }))
+/// Look up a user's current keys on the relay.
+pub async fn lookup(relay: &Relay, username: &str) -> Result<Option<FoundUser>> {
+    let mut stream = connect_io(relay).await?;
+    handshake(&mut stream).await?;
+    write_frame(
+        &mut stream,
+        &Message::Lookup {
+            username: username.to_string(),
+        },
+    )
     .await
     .context("send lookup")?;
-    while let Some(Ok(msg)) = stream.next().await {
-        if let WsMessage::Text(text) = msg {
-            if let Message::LookupResult { public_key, .. } = protocol::from_wire(&text)? {
-                return Ok(public_key);
-            }
+    while let Some(msg) = read_frame(&mut stream).await? {
+        if let Message::LookupResult {
+            public_key,
+            signing_key,
+            rotation,
+            ..
+        } = msg
+        {
+            return Ok(match (public_key, signing_key) {
+                (Some(public_key), Some(signing_key)) if signing_key != [0u8; 32] => {
+                    Some(FoundUser {
+                        public_key,
+                        signing_key,
+                        rotation,
+                    })
+                }
+                _ => None,
+            });
         }
     }
     Ok(None)
 }
 
+/// Publish a new mailbox key and a new signing key, signed by the current one.
+///
+/// The relay moves the username and any queued mail in one step. Envelopes
+/// that arrive before the acknowledgement are opened with the old mailbox
+/// key, or with the new one if a sender already looked up the replacement.
+pub async fn rotate_account(relay: &Relay, id: &mut Identity) -> Result<()> {
+    let new_secret = SecretKey::generate(&mut OsRng);
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let new_signing = SigningKey::from_bytes(&seed);
+    let new_public = new_secret.public_key().to_bytes();
+    let new_signing_public = new_signing.verifying_key().to_bytes();
+    let old_public = id.public_key.to_bytes();
+    let signature = rotate::sign(
+        &id.signing_key,
+        &id.username,
+        &old_public,
+        &id.signing_public,
+        &new_public,
+        &new_signing_public,
+    );
+
+    let mut stream = connect(relay, id).await?;
+    write_frame(
+        &mut stream,
+        &Message::Rotate {
+            public_key: new_public,
+            signing_key: new_signing_public,
+            signature,
+        },
+    )
+    .await
+    .context("send rotate")?;
+
+    while let Some(msg) = read_frame(&mut stream).await? {
+        match msg {
+            Message::Deliver { envelope } => {
+                let sealed = crypto::SealedMessage {
+                    sender_pk: envelope.from,
+                    nonce: envelope.nonce,
+                    ciphertext: envelope.ciphertext,
+                };
+                if crypto::open(&sealed, &id.secret_key).is_err()
+                    && crypto::open(&sealed, &new_secret).is_err()
+                {
+                    warn!(
+                        "queued envelope {} did not open during rotation",
+                        envelope.id
+                    );
+                }
+                let _ = write_frame(&mut stream, &Message::Ack { id: envelope.id }).await;
+            }
+            Message::RotateOk => {
+                id.commit_rotation(new_secret, new_signing)
+                    .context("save rotated identity")?;
+                return Ok(());
+            }
+            Message::RotateError { reason } => anyhow::bail!("rotation rejected: {reason}"),
+            _ => {}
+        }
+    }
+    anyhow::bail!("connection closed before rotation completed")
+}
+
 /// Resolve a public key to its username on the relay (for display).
-pub async fn resolve_key(server: &str, key: &[u8; 32]) -> Result<Option<String>> {
-    let (ws, _) = tokio_tungstenite::connect_async(server)
-        .await
-        .with_context(|| format!("failed to connect to {server}"))?;
-    let (mut sink, mut stream) = ws.split();
-    handshake(&mut sink, &mut stream).await?;
-    sink.send(ws_text(Message::ResolveKey { key: *key }))
+pub async fn resolve_key(relay: &Relay, key: &[u8; 32]) -> Result<Option<String>> {
+    let mut stream = connect_io(relay).await?;
+    handshake(&mut stream).await?;
+    write_frame(&mut stream, &Message::ResolveKey { key: *key })
         .await
         .context("send resolve key")?;
-    while let Some(Ok(msg)) = stream.next().await {
-        if let WsMessage::Text(text) = msg {
-            if let Message::ResolveKeyResult { username } = protocol::from_wire(&text)? {
-                return Ok(username);
-            }
+    while let Some(msg) = read_frame(&mut stream).await? {
+        if let Message::ResolveKeyResult { username } = msg {
+            return Ok(username);
         }
     }
     Ok(None)
 }
 
 /// Fetch the list of registered usernames from the relay.
-pub async fn list_users(server: &str) -> Result<Vec<String>> {
-    let (ws, _) = tokio_tungstenite::connect_async(server)
+pub async fn list_users(relay: &Relay) -> Result<Vec<String>> {
+    let mut stream = connect_io(relay).await?;
+    handshake(&mut stream).await?;
+    write_frame(&mut stream, &Message::ListUsers)
         .await
-        .with_context(|| format!("failed to connect to {server}"))?;
-    let (mut sink, mut stream) = ws.split();
-    handshake(&mut sink, &mut stream).await?;
-    sink.send(ws_text(Message::ListUsers)).await.context("send list users")?;
-    while let Some(Ok(msg)) = stream.next().await {
-        if let WsMessage::Text(text) = msg {
-            if let Message::UserList { usernames } = protocol::from_wire(&text)? {
-                return Ok(usernames);
-            }
+        .context("send list users")?;
+    while let Some(msg) = read_frame(&mut stream).await? {
+        if let Message::UserList { usernames } = msg {
+            return Ok(usernames);
         }
     }
     Ok(Vec::new())
@@ -165,9 +404,9 @@ pub async fn list_users(server: &str) -> Result<Vec<String>> {
 /// connection drops, it reconnects with backoff and re-syncs (safe because
 /// delivery is at-least-once with client-side dedup).
 pub async fn run_reader(
-    id: Identity,
+    mut id: Identity,
     store: Arc<Store>,
-    server: String,
+    relay: Relay,
     mut rx: mpsc::Receiver<ClientMsg>,
 ) {
     // In-flight sends awaiting a SendOk/SendError, keyed by message id.
@@ -176,7 +415,7 @@ pub async fn run_reader(
 
     let mut backoff = Duration::from_millis(500);
     loop {
-        let conn = match connect(&server, &id).await {
+        let conn = match connect(&relay, &id).await {
             Ok(c) => c,
             Err(e) => {
                 warn!("connect failed: {e:#}; retrying in {}ms", backoff.as_millis());
@@ -188,7 +427,7 @@ pub async fn run_reader(
         backoff = Duration::from_millis(500);
 
         // Run the session until the connection drops.
-        if session(conn, &id, &store, &server, &mut rx, &mut pending).await {
+        if session(conn, &mut id, &store, &relay, &mut rx, &mut pending).await {
             break; // rx closed (main loop exited)
         }
         warn!("connection lost; reconnecting");
@@ -208,35 +447,53 @@ struct PendingSend {
 /// (we should stop), false if the connection dropped (we should reconnect).
 async fn session(
     conn: Conn,
-    id: &Identity,
+    id: &mut Identity,
     store: &Arc<Store>,
-    server: &str,
+    relay: &Relay,
     rx: &mut mpsc::Receiver<ClientMsg>,
     pending: &mut std::collections::HashMap<String, PendingSend>,
 ) -> bool {
-    let (mut sink, mut stream) = conn.split();
+    let (mut reader, mut writer) = tokio::io::split(conn);
+    let (incoming_tx, mut incoming_rx) = mpsc::channel::<Message>(64);
+
+    // Reads stay on their own task. `read_exact` is not cancel-safe, so the
+    // session loop must not select on a half-finished frame.
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match read_frame(&mut reader).await {
+                Ok(Some(msg)) => {
+                    if incoming_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    warn!("read failed: {e}");
+                    break;
+                }
+            }
+        }
+    });
 
     // Request any queued messages on connect.
-    if let Err(e) = sink.send(ws_text(Message::Sync)).await {
+    if let Err(e) = write_frame(&mut writer, &Message::Sync).await {
         warn!("failed to send sync: {e}");
+        reader_task.abort();
         return false;
     }
 
-    loop {
+    let stop = loop {
         tokio::select! {
-            // Incoming from the server.
-            msg = stream.next() => {
+            msg = incoming_rx.recv() => {
                 match msg {
-                    Some(Ok(WsMessage::Text(text))) => {
-                        let parsed = match protocol::from_wire(&text) {
-                            Ok(m) => m,
-                            Err(e) => { warn!("bad message: {e}"); continue; }
-                        };
+                    Some(parsed) => {
                         match parsed {
                             Message::Deliver { envelope } => {
-                                handle_deliver(id, store, server, &envelope).await;
-                                // ACK so the server drops it.
-                                let _ = sink.send(ws_text(Message::Ack { id: envelope.id })).await;
+                                // Ack only after the body is stored. A failed
+                                // open leaves the envelope on the relay.
+                                if handle_deliver(id, store, relay, &envelope).await {
+                                    let _ = write_frame(&mut writer, &Message::Ack { id: envelope.id }).await;
+                                }
                             }
                             Message::SendOk { id: msg_id } => {
                                 if let Some(p) = pending.remove(&msg_id) {
@@ -258,42 +515,41 @@ async fn session(
                             _ => {}
                         }
                     }
-                    Some(Ok(WsMessage::Close(_))) | None => return false,
-                    _ => {}
+                    None => break false,
                 }
             }
-            // Outgoing from the main loop.
             cmd = rx.recv() => {
                 match cmd {
-                    Some(ClientMsg::Send { recipient, body }) => {
-                        if let Err(e) = send_over(&mut sink, id, store, server, &recipient, &body, pending).await {
+                    Some(ClientMsg::Send { recipient, recipient_key, body }) => {
+                        if let Err(e) = send_over(&mut writer, id, store, &recipient, recipient_key, &body, pending).await {
                             warn!("failed to send to {recipient}: {e:#}");
                         }
                     }
-                    None => return true,
+                    None => break true,
                 }
             }
         }
-    }
+    };
+    reader_task.abort();
+    stop
 }
 
 /// Encrypt and send a message over an existing connection.
 ///
 /// Resolves the recipient username to a key, seals the message, and records
 /// the send as pending so the SendOk/SendError reply can be correlated.
-async fn send_over(
-    sink: &mut futures_util::stream::SplitSink<Conn, WsMessage>,
+async fn send_over<W>(
+    writer: &mut W,
     id: &Identity,
     store: &Store,
-    server: &str,
     recipient: &str,
+    pk_bytes: [u8; 32],
     body: &str,
     pending: &mut std::collections::HashMap<String, PendingSend>,
-) -> Result<()> {
-    // Resolve the recipient's username to their public key.
-    let pk_bytes = lookup(server, recipient)
-        .await?
-        .with_context(|| format!("recipient '{recipient}' not found on server"))?;
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     let recipient_pk = PublicKey::from(pk_bytes);
 
     // Cache the recipient's key -> username mapping for display.
@@ -321,10 +577,13 @@ async fn send_over(
         },
     );
 
-    sink.send(ws_text(Message::Send {
-        to: pk_bytes,
-        envelope,
-    }))
+    write_frame(
+        writer,
+        &Message::Send {
+            to: pk_bytes,
+            envelope,
+        },
+    )
     .await
     .context("send message")?;
     Ok(())
@@ -339,23 +598,38 @@ fn print_prompt() {
 
 /// Decrypt and store a delivered envelope, printing it to the console.
 ///
-/// The sender's key (`envelope.from`) is used to derive the shared secret.
-/// The sender's username is resolved for display and cached locally.
-async fn handle_deliver(id: &Identity, store: &Store, server: &str, envelope: &Envelope) {
-    let sealed = echat_common::crypto::SealedMessage {
+/// Returns true only when the body is in the local store. The caller acks
+/// only in that case.
+async fn handle_deliver(id: &Identity, store: &Store, relay: &Relay, envelope: &Envelope) -> bool {
+    let sealed = signet_common::crypto::SealedMessage {
         sender_pk: envelope.from,
         nonce: envelope.nonce,
         ciphertext: envelope.ciphertext.clone(),
     };
-    match crypto::open(&sealed, &id.secret_key) {
+    let opened = crypto::open(&sealed, &id.secret_key).or_else(|_| {
+        id.previous_secret
+            .as_ref()
+            .ok_or(crypto_box::aead::Error)
+            .and_then(|prev| crypto::open(&sealed, prev))
+    });
+    match opened {
         Ok(plaintext) => {
             let body = String::from_utf8_lossy(&plaintext).into_owned();
             let from_hex = key_hex(&envelope.from);
             let to_hex = key_hex(&envelope.to);
-            let _ = store.save_incoming(&envelope.id, &from_hex, &to_hex, &body, envelope.created_at);
+            if let Err(e) = store.save_incoming(
+                &envelope.id,
+                &from_hex,
+                &to_hex,
+                &body,
+                envelope.created_at,
+            ) {
+                warn!("failed to store message {}: {e:#}", envelope.id);
+                return false;
+            }
 
             // Resolve the sender's username for display (and cache it).
-            let sender_name = resolve_key(server, &envelope.from)
+            let sender_name = resolve_key(relay, &envelope.from)
                 .await
                 .ok()
                 .flatten()
@@ -364,9 +638,11 @@ async fn handle_deliver(id: &Identity, store: &Store, server: &str, envelope: &E
 
             println!("\n[{}] {}: {}", sender_name, sender_name, body);
             print_prompt();
+            true
         }
         Err(e) => {
             warn!("failed to decrypt message from key {:?}: {e}", &envelope.from[..4]);
+            false
         }
     }
 }
@@ -376,7 +652,40 @@ fn short_key(hex: &str) -> String {
     format!("{}…{}", &hex[..8], &hex[hex.len() - 8..])
 }
 
-/// Build a text WebSocket message from a protocol message.
-fn ws_text(msg: Message) -> WsMessage {
-    WsMessage::Text(protocol::to_wire(&msg).expect("serialize protocol message"))
+/// Read one frame. The bytes are defined by `signet-protocol`; tokio only fills the buffer.
+async fn read_frame<R>(r: &mut R) -> std::io::Result<Option<Message>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut header = [0u8; 4];
+    let mut filled = 0;
+    while filled < 4 {
+        match r.read(&mut header[filled..]).await {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated frame header",
+                ))
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let len = signet_protocol::body_len(header)?;
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).await?;
+    Ok(Some(signet_protocol::decode_body(&body)?))
+}
+
+/// Write one frame.
+async fn write_frame<W>(w: &mut W, msg: &Message) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let bytes = signet_protocol::encode_frame(msg)?;
+    w.write_all(&bytes).await?;
+    w.flush().await?;
+    Ok(())
 }

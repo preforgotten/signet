@@ -1,238 +1,174 @@
-# echat — a simple end-to-end encrypted chat
+# Signet Chat
 
-A small, casual end-to-end encrypted chat for friend groups, written in Rust.
+Signet Chat is the first application built on Signet, a small end-to-end encrypted relay protocol for a few friends. One relay moves sealed messages. It cannot read them. Each person keeps their own history on their own machine.
 
-- **End-to-end encrypted**: messages are sealed with the recipient's public
-  key before they ever leave your machine. The server only ever sees
-  ciphertext and routing metadata — it cannot read your messages.
-- **Store-and-forward**: the server holds messages in a per-recipient queue
-  until you're online to receive them, then forgets them. Your full history
-  lives locally on your own machine.
-- **Lossless by design**: a message leaves the server's queue only when the
-  recipient confirms (ACKs) that they've stored it locally. Online or
-  offline, connected or dropped — no message is lost.
-- **No long-term server memory**: undelivered messages are dropped after a
-  TTL (default 7 days). The server is a dumb relay.
+Signet is version 0. The byte-level rules are in [`docs/protocol.md`](docs/protocol.md). A walk-through of the same design is [`docs/protocol.html`](docs/protocol.html).
 
-## Architecture
+## The picture
 
 ```
-┌──────────┐   WSS    ┌─────────────────┐   WSS   ┌──────────┐
-│  Alice   │ ◄──────► │   Relay Server  │ ◄─────► │   Bob    │
-│ (client) │          │  (queue, auth)  │         │ (client) │
-└──────────┘          └─────────────────┘         └──────────┘
-     │ SQLite local        ephemeral only               │ SQLite local
-     └── message history   └── no long-term storage    └── message history
+Alice's computer                         relay                          Bob's computer
+mailbox key ──seals the envelope──►  queue of sealed envelopes  ──► mailbox key opens it
+signing key ──signs a key change──►  username directory         ──► pin, then check fingerprints
+storage key ──locks signet.db        (never sees this key)
 ```
 
-Three crates:
+Three keys, three jobs:
 
-| Crate | Role |
-|-------|------|
-| `crates/common` | Wire protocol, crypto (sealed box), key storage |
-| `crates/server` | WebSocket relay with per-user queues + TTL |
-| `crates/client` | Identity, encryption, local SQLite history, CLI |
+| Key | What it is | Who else has it | What it opens |
+|---|---|---|---|
+| Mailbox | X25519 key pair | Friends have the public half | An envelope on the wire |
+| Signing | Ed25519 key pair | Friends have the public half | Nothing. It signs the next mailbox key. |
+| Storage | One random key, wrapped by your passphrase | Nobody | The message history in `signet.db` |
 
-## Transport & protocol
+The username is a label in the relay's directory. The mailbox key is who you are for encryption. The signing key is how your friends recognize a later key change as yours.
 
-Clients and the server talk over a single **WebSocket** connection
-(`tokio-tungstenite`), with JSON-serialized protocol frames. The transport
-is plain WebSocket (no TLS by default); confidentiality comes from the
-end-to-end encryption, not the channel.
+A message is sealed to your friend's mailbox key, then thrown away by the relay once they have stored it. Your copy of the text is sealed again, under the storage key, and that copy never leaves the machine.
 
-A chat session holds **one persistent connection** owned by a background
-reader task, which handles both incoming deliveries and outgoing sends. The
-protocol frames are:
+## What the relay does
 
-| Frame | Direction | Purpose |
-|-------|-----------|---------|
-| `Hello` / `HelloOk` / `HelloError` | C↔S | Version handshake (must be first) |
-| `Register` / `RegisterOk` / `RegisterError` | C↔S | Claim a username + publish your public key |
-| `Lookup` / `LookupResult` | C↔S | Resolve a username to its public key |
-| `ResolveKey` / `ResolveKeyResult` | C↔S | Resolve a public key to its username (display) |
-| `ListUsers` / `UserList` | C↔S | List registered usernames |
-| `Send` / `SendOk` / `SendError` | C↔S | Deliver an envelope; server confirms acceptance |
-| `Deliver` | S→C | An envelope queued for you |
-| `Ack` | C→S | Confirm receipt so the server can drop it |
-| `Sync` | C→S | Pull queued messages (sent on connect) |
+It remembers usernames and keys. It holds envelopes until the recipient says they have saved them. That queue is written to `server/queue.json`, so a restart keeps mail that has not been acked and has not expired.
 
-The protocol is versioned (`PROTOCOL_VERSION`); a mismatched client and
-server fail loudly at the `Hello` handshake instead of silently misbehaving.
-The server also rejects frames larger than 1 MiB to bound resource use.
+1. You send an envelope. The relay puts it in that person's queue.
+2. If they are connected, it also pushes a copy.
+3. They open it, write it into their database, and ack.
+4. The ack deletes the queue entry.
 
-### Delivery model
+If the connection dies before the ack, the envelope is still there. The next connection sends `sync` and the relay offers it again. Seeing the same message twice is harmless. The client stores each id once.
 
-The server's queue is the **single source of truth**. The invariant:
+Undelivered envelopes last 7 days. The directory and the queue are both files. A restart loads what is still inside that window.
 
-> A message enters the queue, and leaves it only when the recipient ACKs it
-> after saving it locally.
+## Changing keys
 
-- Every `Send` is queued first. If the recipient is online, a copy is also
-  pushed to their live connection — but the queued copy stays until ACKed.
-- `Sync` (sent on connect) returns copies of queued messages without
-  removing them; the client ACKs each one after storing it.
-- This gives **at-least-once** delivery with client-side dedup by message id.
-  A dropped connection is safe: the message simply stays queued until the
-  client reconnects and ACKs.
+`signet-chat rotate` makes a new mailbox key and a new signing key. The old signing key signs that replacement. The relay moves your username, and any mail still waiting, onto the new mailbox key in one step.
 
-Sessions are just delivery channels — they don't affect correctness.
+Friends who already pinned you do not follow along by themselves.
 
-If the connection drops, the client **auto-reconnects with exponential
-backoff** and re-syncs. Because delivery is at-least-once with client-side
-dedup, reconnecting never loses or duplicates a message. The sender also
-learns the real outcome of each send: `SendOk` confirms the server accepted
-and queued it, `SendError` reports a rejection (e.g. unknown recipient).
+- If the change was signed by the key they pinned, the client stops and asks them to compare the new fingerprints with you.
+- If it was not signed by that key, the client treats it as a different person, and asks before pinning it.
 
-## Crypto
+The first time you message someone, their current keys are pinned and the message is sent. The client prints the fingerprints and does not wait. Compare them before you trust that first pin. After that, a change is a stop.
 
-Each user has a long-term X25519 keypair. **The public key is the real
-identity**; the username is a unique alias used only for display. Messages
-are routed, stored, and encrypted by key; usernames are resolved to keys on
-the way out and back to usernames only for display.
+Mail that was already sealed to the old mailbox key can still be opened. The client keeps that old secret until the next rotation. It does not ack an envelope it could not store, so the relay offers that envelope again. The storage key does not change, so the history on disk stays readable.
 
-Messages use the classic NaCl `crypto_box` construction:
+Someone who later steals a mailbox key can still open old wire envelopes sealed to it. Rotation does not reach back into copies they already saved. That is the forward-secrecy limit of version 0.
 
-1. Sender derives a shared secret from their secret key + recipient's public
-   key (X25519 ECDH).
-2. A random 24-byte nonce is generated per message.
-3. The message is encrypted with ChaCha20-Poly1305, giving confidentiality
-   and authenticity (only the sender holds their secret key).
-4. Recipient derives the same shared secret and decrypts.
+## Layout
 
-The private key never leaves your machine. It is stored encrypted at rest,
-protected by a passphrase (Argon2id).
+| Crate | What it holds |
+|---|---|
+| `crates/protocol` | The TCP frame and the binary messages. No dependencies beyond Rust itself. |
+| `crates/common` | The three keys, the seal, and the rotation signature. |
+| `crates/server` | The relay: directory plus queue. |
+| `crates/client` | The CLI, the pins, and the local history. |
+| `tests` | End-to-end runs of the real client and relay binaries. |
 
-**Known tradeoff (accepted for v1):** because the shared secret is derived
-from long-term keys, an attacker who later leaks a user's long-term private
-key could decrypt previously recorded messages. This is the forward-secrecy
-gap; a Double Ratchet would close it in a future version.
+On the wire, each frame is a 4-byte big-endian length and then one binary message, at most 1 MiB. There is no JSON in the frame. The first message on a connection is `hello` with version 0.
 
-## Usage
+TLS is optional and sits under the frames. Give the relay a certificate and a key, and give the client that certificate. The client trusts that file and nothing else. A plain client cannot talk to a TLS relay.
 
-### 1. Start the server
+## Run it
+
+Start the relay. For a machine other people can reach, put TLS under the frames:
 
 ```sh
-cargo run -p echat-server -- --bind 127.0.0.1:8080
+openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -nodes \
+  -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost,IP:127.0.0.1
+
+cargo run -p signet-relay -- --bind 127.0.0.1:8080 --tls-cert cert.pem --tls-key key.pem
 ```
 
-The server stores registered users in `~/.encrypted-chat/server/users.json`
-by default. Use `--data-dir <path>` to store server data elsewhere.
-
-### 2. Create a user (account)
+The name in the certificate has to be the host the client dials. Omit `--tls-cert` and `--tls-key` for a plain socket on your own machine:
 
 ```sh
-cargo run -p echat-client -- user create alice
-# prompts for a passphrase
+cargo run -p signet-relay -- --bind 127.0.0.1:8080
 ```
 
-Each user is an **account** managed by the client. A user's identity and
-message history live in a data directory, and a local registry maps
-usernames to their directories.
-
-Default layout:
-
-```
-~/.encrypted-chat/
-├── config.json            # top-level: server_path, client_path (relative)
-├── server/                # server data
-│   └── users.json         # persisted username ↔ key directory
-└── client/                # client data
-    ├── config.json        # user registry (relative paths) + active user
-    └── data/<name>/       # per-user data
-        ├── identity.json  # keypair (private key encrypted with passphrase)
-        └── echat.db       # local message history (SQLite)
-```
-
-The top-level `config.json` records where the server and client data live
-(relative to `~/.encrypted-chat`), so the whole tree can be relocated. The
-server persists its user directory to `server/users.json`, so registered
-users survive a server restart; the message queue itself stays ephemeral.
-
-### 3. Manage users
+Create two users, from two terminals. Each command asks for a passphrase.
 
 ```sh
-cargo run -p echat-client -- user list                 # list users and paths
-cargo run -p echat-client -- user path alice           # show alice's data path
-cargo run -p echat-client -- user path alice ~/alice   # move alice's data
-cargo run -p echat-client -- user clean alice          # delete alice's local data
-cargo run -p echat-client -- user use alice            # set alice as the active user
-cargo run -p echat-client -- user active               # show the active user
+cargo run -p signet-chat -- user create alice
+cargo run -p signet-chat -- user create bob
+cargo run -p signet-chat -- user use alice
+cargo run -p signet-chat -- register
+cargo run -p signet-chat -- --user bob register
 ```
 
-### 4. Register with the server
+If the relay is using TLS, add `--tls-cert cert.pem` to every client command that connects (`register`, `rotate`, `chat`, `lookup`).
+
+To keep strangers from creating accounts, start the relay with `--invite friends` and pass the same string on every client command: `--invite friends`. The invite is part of the signature that proves you hold both private keys. A relay with no invite still requires that proof, and accepts an empty invite.
+
+Chat as Alice:
 
 ```sh
-cargo run -p echat-client -- register
+cargo run -p signet-chat -- chat
 ```
 
-### 5. Chat
-
-```sh
-cargo run -p echat-client -- chat
 ```
-
-Every command acts as the **active user** (set with `user use <name>`), so
-`--user` can be omitted. `--user <name>` still overrides the active user for
-a single command, and `--data-dir` remains a low-level override.
-
-In the chat session:
-
-```
-> bob: hello, this is encrypted!
-sent to bob
-> /users          # list registered users
-> /lookup bob     # show bob's key fingerprint
-> /chats          # show your conversations (from local history)
-> /history bob    # show the messages in your chat with bob
+> bob: hello
+> /lookup bob
+> /chats
+> /history bob
 > /quit
 ```
 
-`/users` lists who is registered on the server so you can discover who to
-message. `/chats` shows your existing conversations, derived from local
-history — sending the first message to a user "creates" a chat with them.
-This is a purely client-side model; the server doesn't track conversations.
-`/history <user>` shows the messages in one conversation; `/history` with no
-argument shows recent messages across all conversations. Because the client
-is multi-user, each history line shows both the sender and the receiver
-(e.g. `alice -> bob: hello`).
-
-Messages are delivered in real time if the recipient is online, or queued
-on the server and delivered when they next connect. Because delivery is
-at-least-once with client-side dedup, reconnecting never loses or duplicates
-a message.
-
-### Verifying identities (optional)
-
-The server is a convenient directory, but not a trusted one. To be sure
-you're talking to the real Bob, compare key fingerprints out-of-band:
+The first send to Bob prints his fingerprints and pins them, then sends. Compare those with Bob, who can print his own:
 
 ```sh
-cargo run -p echat-client -- fingerprint
+cargo run -p signet-chat -- --user bob fingerprint
 ```
 
-## Security notes
+Rotate Alice's keys, then tell Bob the new signing fingerprint. His next message to Alice will stop and ask him to confirm.
 
-- The server never sees plaintext or your private key.
-- Your local message history is stored in plaintext SQLite. The *private
-  key* is encrypted at rest, but the decrypted message bodies are not. If
-  you want the message store itself encrypted, that's a future enhancement.
-- Registration is idempotent: reconnecting with the same key is allowed;
-  a different key cannot steal an existing username. Both usernames and
-  public keys are unique per server.
-- The server persists its **user directory** (username ↔ key) to disk, so
-  registered users survive a restart. The **message queue is in-memory
-  only**: a server restart clears undelivered messages. This matches the
-  "server doesn't remember old messages" intent, while keeping identities
-  durable.
-- The client **auto-reconnects** with exponential backoff if the socket
-  drops, and re-syncs on reconnect. The queue makes this safe (no loss).
+```sh
+cargo run -p signet-chat -- rotate
+```
 
-## Future ideas
+Other user commands:
 
-- Double Ratchet for forward secrecy
-- Group chats (encrypt one envelope per member)
-- Encrypted local message store
-- Key rotation
-- Read receipts
-- Request/response correlation ids (the protocol currently relies on frame
-  ordering for `Lookup`/`Register` replies)
+```sh
+cargo run -p signet-chat -- user list
+cargo run -p signet-chat -- user path alice
+cargo run -p signet-chat -- user path alice ~/alice
+cargo run -p signet-chat -- user use alice
+cargo run -p signet-chat -- user active
+cargo run -p signet-chat -- user clean alice
+```
+
+`--user <name>` overrides the active user for one command. `--data-dir` overrides the directory.
+
+Files, by default under `~/.signet-chat/`:
+
+```
+config.json                 where the server and client data live
+server/challenge.key       relay key used only to check a registration seal
+server/users.json           username directory (survives a restart)
+server/queue.json           envelopes not yet acked (survives a restart, until the TTL)
+client/config.json          local users and who is active
+client/data/<name>/identity.json
+                            mailbox key, signing key, storage key, wrapped by the passphrase
+client/data/<name>/signet.db
+                            history. Message text is sealed with the storage key.
+```
+
+`users.json` is who is registered. `queue.json` is mail they have not acked yet. After an ack, that envelope is gone from the file. History that people can reread lives only in each client's `signet.db`.
+
+## What version 0 leaves out
+
+- Forward secrecy. A later copy of a mailbox private key opens old envelopes sealed to it.
+- Groups. One envelope is for one recipient.
+- Hiding frame sizes from the relay itself. TLS hides them from the rest of the path. The relay still sees who is connected, when, and how large each frame is.
+- More than one device using the same keys.
+
+A Double Ratchet, group envelopes, and read receipts are the natural later steps.
+
+## Tests
+
+Unit tests live next to the code. The end-to-end suite is `tests/`. It builds the real binaries and runs them in a temporary home:
+
+```sh
+cargo test -p signet-e2e --test e2e
+```
+
+That suite sends a message while the recipient is online, sends one that waits through a relay restart, repeats a session over TLS, rejects a missing invite, and checks that a rotation asks before the next message is sent.

@@ -1,5 +1,5 @@
 [package]
-name = "echat-common"
+name = "signet-common"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 crypto_box = { workspace = true }
 x25519-dalek = { workspace = true }
+ed25519-dalek = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 zeroize = { workspace = true }

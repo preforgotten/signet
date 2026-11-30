@@ -1,9 +1,9 @@
-//! Shared path resolution for the echat data tree.
+//! Shared path resolution for the Signet Chat data tree.
 //!
-//! Layout under the base directory (default `~/.encrypted-chat`):
+//! Layout under the base directory (default `~/.signet-chat`):
 //!
 //! ```text
-//! ~/.encrypted-chat/
+//! ~/.signet-chat/
 //! ├── config.json     # top-level: server_path, client_path (relative)
 //! ├── server/         # server data (users.json)
 //! └── client/         # client data (config.json + data/<name>/)
@@ -16,12 +16,21 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The base directory for all echat state: ~/.encrypted-chat.
+/// The base directory for Signet Chat state.
+///
+/// New installs use `~/.signet-chat`. An existing `~/.encrypted-chat` tree is
+/// kept when the new directory has not been created yet.
 pub fn base_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".encrypted-chat")
+    let current = home.join(".signet-chat");
+    let previous = home.join(".encrypted-chat");
+    if current.exists() || !previous.exists() {
+        current
+    } else {
+        previous
+    }
 }
 
 /// The path to the top-level config file.

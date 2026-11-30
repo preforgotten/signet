@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/common", "crates/server", "crates/client"]
+members = ["crates/protocol", "crates/common", "crates/server", "crates/client", "tests"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,9 +11,6 @@ license = "MIT OR Apache-2.0"
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 
-# WebSocket (shared by server + client)
-tokio-tungstenite = "0.24"
-
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -21,6 +18,7 @@ serde_json = "1"
 # Crypto
 crypto_box = { version = "0.9", features = ["std", "chacha20"] }
 x25519-dalek = "2"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "zeroize"] }
 argon2 = "0.5"
 rand = "0.8"
 sha2 = "0.10"
@@ -35,3 +33,8 @@ thiserror = "1"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
+
+# TLS. ring, not aws-lc, so the build does not need a C toolchain.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"

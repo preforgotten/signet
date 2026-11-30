@@ -1,4 +1,4 @@
-//! The echat client.
+//! Signet Chat, the first application built on the Signet protocol.
 //!
 //! Responsibilities:
 //! - Manage local users (identity keypairs) via a config registry.
@@ -18,15 +18,15 @@ use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
-use echat_common::keys;
-use echat_common::paths::expand_tilde;
+use signet_common::keys;
+use signet_common::paths::expand_tilde;
 
 use crate::config::{default_user_rel, Config};
 use crate::db::{key_hex, Store};
 
-/// The echat client.
+/// Signet Chat, the first application built on the Signet protocol.
 #[derive(Parser, Debug)]
-#[command(name = "echat-client", about = "Encrypted chat client")]
+#[command(name = "signet-chat", about = "Signet Chat, a client for the Signet protocol")]
 struct Args {
     /// The user to act as (resolves to their configured data directory).
     #[arg(long)]
@@ -37,9 +37,18 @@ struct Args {
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// Relay server address.
-    #[arg(long, default_value = "ws://127.0.0.1:8080")]
+    /// Relay server address, as host:port.
+    #[arg(long, default_value = "127.0.0.1:8080")]
     server: String,
+
+    /// PEM certificate of the relay, or of the CA that signed it.
+    /// When set, the connection is TLS and this file is the only trust anchor.
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+
+    /// Invite string the relay was started with. Empty when the relay has none.
+    #[arg(long, default_value = "")]
+    invite: String,
 
     #[command(subcommand)]
     command: Command,
@@ -79,18 +88,34 @@ fn resolve_user_dir(username: &str) -> Result<PathBuf> {
         return Ok(dir);
     }
     anyhow::bail!(
-        "user '{username}' is not registered. Create it with: echat-client user create {username}"
+        "user '{username}' is not registered. Create it with: signet-chat user create {username}"
     )
 }
 
 /// Path to the identity key file for the resolved data dir.
+fn relay_of(args: &Args) -> net::Relay {
+    net::Relay {
+        addr: args.server.clone(),
+        tls_cert: args.tls_cert.clone().map(|p| expand_tilde(&p)),
+        invite: args.invite.clone(),
+    }
+}
+
 fn identity_path(dir: &Path) -> PathBuf {
     dir.join("identity.json")
 }
 
 /// Path to the local message store for the resolved data dir.
+///
+/// `echat.db` is the name used before the application was called Signet Chat.
 fn db_path(dir: &Path) -> PathBuf {
-    dir.join("echat.db")
+    let current = dir.join("signet.db");
+    let previous = dir.join("echat.db");
+    if current.exists() || !previous.exists() {
+        current
+    } else {
+        previous
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -104,6 +129,8 @@ enum Command {
     Fingerprint,
     /// Register your identity with the relay server.
     Register,
+    /// Replace your mailbox key and signing key. Contacts must confirm the new fingerprint.
+    Rotate,
     /// Look up another user's public key on the server.
     Lookup {
         username: String,
@@ -163,6 +190,7 @@ async fn main() -> Result<()> {
         },
         Command::Fingerprint => fingerprint(&args)?,
         Command::Register => register(&args).await?,
+        Command::Rotate => rotate_keys(&args).await?,
         Command::Lookup { ref username } => lookup(&args, username).await?,
         Command::Chat => chat(&args).await?,
     }
@@ -304,7 +332,7 @@ fn user_list() -> Result<()> {
     let cfg = Config::load()?;
     let entries = cfg.entries();
     if entries.is_empty() {
-        println!("(no users. Create one with: echat-client user create <name>)");
+        println!("(no users. Create one with: signet-chat user create <name>)");
     } else {
         for (name, dir) in entries {
             println!("{name}: {}", dir.display());
@@ -318,7 +346,7 @@ fn user_use(username: &str) -> Result<()> {
     let mut cfg = Config::load()?;
     if !cfg.set_active_user(username) {
         anyhow::bail!(
-            "user '{username}' is not registered. Create it with: echat-client user create {username}"
+            "user '{username}' is not registered. Create it with: signet-chat user create {username}"
         );
     }
     cfg.save()?;
@@ -331,7 +359,7 @@ fn user_active() -> Result<()> {
     let cfg = Config::load()?;
     match cfg.active_user() {
         Some(u) => println!("{u}"),
-        None => println!("(no active user. Set one with: echat-client user use <name>)"),
+        None => println!("(no active user. Set one with: signet-chat user use <name>)"),
     }
     Ok(())
 }
@@ -342,7 +370,9 @@ fn fingerprint(args: &Args) -> Result<()> {
     let identity = identity_path(&dir);
     let pass = prompt_passphrase("Passphrase: ")?;
     let id = keys::load(&identity, &pass).context("failed to load identity")?;
-    println!("{}: {}", id.username, id.fingerprint());
+    println!("{}:", id.username);
+    println!("  mailbox {}", id.fingerprint());
+    println!("  signing {}", id.signing_fingerprint());
     Ok(())
 }
 
@@ -352,18 +382,44 @@ async fn register(args: &Args) -> Result<()> {
     let identity = identity_path(&dir);
     let pass = prompt_passphrase("Passphrase: ")?;
     let id = keys::load(&identity, &pass).context("failed to load identity")?;
-    net::register(&args.server, &id).await?;
+    net::register(&relay_of(args), &id).await?;
     println!("Registered {} with {}", id.username, args.server);
+    println!("  mailbox {}", id.fingerprint());
+    println!("  signing {}", id.signing_fingerprint());
+    Ok(())
+}
+
+/// Rotate the mailbox key and the signing key.
+async fn rotate_keys(args: &Args) -> Result<()> {
+    let dir = resolve_data_dir(args)?;
+    let identity = identity_path(&dir);
+    let pass = prompt_passphrase("Passphrase: ")?;
+    let mut id = keys::load(&identity, &pass).context("failed to load identity")?;
+    let old_box = id.fingerprint();
+    let old_sign = id.signing_fingerprint();
+    net::rotate_account(&relay_of(args), &mut id).await?;
+    println!("Rotated {}.", id.username);
+    println!("  was mailbox {old_box}");
+    println!("  was signing {old_sign}");
+    println!("  now mailbox {}", id.fingerprint());
+    println!("  now signing {}", id.signing_fingerprint());
+    println!("Contacts must confirm the new signing fingerprint before they encrypt to you.");
     Ok(())
 }
 
 /// Look up a user's public key on the server.
 async fn lookup(args: &Args, username: &str) -> Result<()> {
-    let pk = net::lookup(&args.server, username).await?;
-    match pk {
-        Some(pk) => {
-            let fp = echat_common::crypto::fingerprint(&crypto_box::PublicKey::from(pk));
-            println!("{username}: {fp}");
+    match net::lookup(&relay_of(args), username).await? {
+        Some(found) => {
+            println!("{username}:");
+            println!(
+                "  mailbox {}",
+                signet_common::crypto::fingerprint_bytes(&found.public_key)
+            );
+            println!(
+                "  signing {}",
+                signet_common::crypto::fingerprint_bytes(&found.signing_key)
+            );
         }
         None => println!("{username}: not found"),
     }
@@ -377,7 +433,7 @@ async fn chat(args: &Args) -> Result<()> {
     let pass = prompt_passphrase("Passphrase: ")?;
     let id = keys::load(&identity, &pass).context("failed to load identity")?;
 
-    let store = Arc::new(Store::open(&db_path(&dir))?);
+    let store = Arc::new(Store::open(&db_path(&dir), &id.storage_key)?);
 
     println!("Connected as {}. Type /help for commands.", id.username);
 
@@ -387,8 +443,8 @@ async fn chat(args: &Args) -> Result<()> {
     // Spawn the network reader loop (handles connect + auto-reconnect).
     let store_rx = store.clone();
     let id_rx = id.clone();
-    let server_rx = args.server.clone();
-    let net_task = tokio::spawn(net::run_reader(id_rx, store_rx, server_rx, rx));
+    let relay = relay_of(args);
+    let net_task = tokio::spawn(net::run_reader(id_rx, store_rx, relay.clone(), rx));
 
     // Main input loop.
     let mut input = String::new();
@@ -417,13 +473,13 @@ async fn chat(args: &Args) -> Result<()> {
                     if name.is_empty() {
                         println!("usage: /lookup <username>");
                     } else {
-                        let pk = net::lookup(&args.server, name).await?;
-                        match pk {
-                            Some(pk) => {
-                                let fp = echat_common::crypto::fingerprint(
-                                    &crypto_box::PublicKey::from(pk),
+                        match net::lookup(&relay, name).await? {
+                            Some(found) => {
+                                println!(
+                                    "{name}: mailbox {} signing {}",
+                                    signet_common::crypto::fingerprint_bytes(&found.public_key),
+                                    signet_common::crypto::fingerprint_bytes(&found.signing_key)
                                 );
-                                println!("{name}: {fp}");
                             }
                             None => println!("{name}: not found"),
                         }
@@ -433,19 +489,14 @@ async fn chat(args: &Args) -> Result<()> {
                     let name = cmd.split_whitespace().nth(1);
                     let msgs = match name {
                         Some(partner) => {
-                            // Resolve the partner's username to a key.
-                            let pk = net::lookup(&args.server, partner).await?;
-                            match pk {
-                                Some(pk) => store.history(
-                                    &key_hex(&id.public_key.to_bytes()),
-                                    &key_hex(&pk),
-                                    100,
-                                )?,
-                                None => {
-                                    println!("user '{partner}' not found");
-                                    continue;
-                                }
-                            }
+                            let Some(pk) = confirmed_key(&relay, &store, partner).await? else {
+                                continue;
+                            };
+                            store.history(
+                                &key_hex(&id.public_key.to_bytes()),
+                                &key_hex(&pk),
+                                100,
+                            )?
                         }
                         None => store.recent(50)?,
                     };
@@ -473,7 +524,7 @@ async fn chat(args: &Args) -> Result<()> {
                     }
                 }
                 "users" => {
-                    let users = net::list_users(&args.server).await?;
+                    let users = net::list_users(&relay).await?;
                     if users.is_empty() {
                         println!("(no users registered)");
                     } else {
@@ -497,14 +548,78 @@ async fn chat(args: &Args) -> Result<()> {
             }
         };
 
-        // Hand the send to the reader task over the persistent connection.
+        let Some(recipient_key) = confirmed_key(&relay, &store, &recipient).await? else {
+            continue;
+        };
         let _ = tx
-            .send(net::ClientMsg::Send { recipient, body })
+            .send(net::ClientMsg::Send {
+                recipient,
+                recipient_key,
+                body,
+            })
             .await;
     }
 
     net_task.abort();
     Ok(())
+}
+
+/// Resolve a username to the pinned mailbox key, stopping on a change.
+async fn confirmed_key(relay: &net::Relay, store: &Store, username: &str) -> Result<Option<[u8; 32]>> {
+    let Some(found) = net::lookup(relay, username).await? else {
+        println!("{username}: not found");
+        return Ok(None);
+    };
+    let mailbox = signet_common::crypto::fingerprint_bytes(&found.public_key);
+    let signing = signet_common::crypto::fingerprint_bytes(&found.signing_key);
+    match store.pin(username)? {
+        None => {
+            store.set_pin(username, &found.public_key, &found.signing_key)?;
+            println!("Pinned {username}.");
+            println!("  mailbox {mailbox}");
+            println!("  signing {signing}");
+            Ok(Some(found.public_key))
+        }
+        Some((public, pinned_signing))
+            if public == found.public_key && pinned_signing == found.signing_key =>
+        {
+            Ok(Some(found.public_key))
+        }
+        Some((public, pinned_signing)) => {
+            let signed = found.rotation.as_ref().is_some_and(|rot| {
+                rot.previous_public_key == public
+                    && rot.previous_signing_key == pinned_signing
+                    && signet_common::rotate::verify(
+                        &pinned_signing,
+                        &rot.signature,
+                        username,
+                        &public,
+                        &found.public_key,
+                        &found.signing_key,
+                    )
+            });
+            if signed {
+                println!("{username} signed a key rotation.");
+                println!("  mailbox {mailbox}");
+                println!("  signing {signing}");
+                if !prompt_confirm("Accept it after comparing those fingerprints out of band?")? {
+                    println!("not accepted");
+                    return Ok(None);
+                }
+            } else {
+                println!("{username}'s keys changed and the pinned signing key did not sign the change.");
+                println!("  mailbox {mailbox}");
+                println!("  signing {signing}");
+                if !prompt_confirm("Treat this as a different identity?")? {
+                    println!("not accepted");
+                    return Ok(None);
+                }
+            }
+            store.rebind_partner(&key_hex(&public), &key_hex(&found.public_key), username)?;
+            store.set_pin(username, &found.public_key, &found.signing_key)?;
+            Ok(Some(found.public_key))
+        }
+    }
 }
 
 fn print_help() {

@@ -1,6 +1,6 @@
 //! Local user registry: maps usernames to their data directories.
 //!
-//! The registry lives in the client data dir (`~/.encrypted-chat/client/`),
+//! The registry lives in the client data dir (`~/.signet-chat/client/`),
 //! at `config.json`. User data paths are stored **relative** to the client
 //! dir (e.g. `data/alice`), so the whole tree can be relocated.
 
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use echat_common::paths::TopConfig;
+use signet_common::paths::TopConfig;
 
 /// The on-disk user registry.
 #[derive(Debug, Default, Serialize, Deserialize)]

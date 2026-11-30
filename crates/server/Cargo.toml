@@ -1,23 +1,30 @@
 [package]
-name = "echat-server"
+name = "signet-relay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "echat-server"
+name = "signet-relay"
 path = "src/main.rs"
 
 [dependencies]
-echat-common = { path = "../common" }
+signet-common = { path = "../common" }
+signet-protocol = { path = "../protocol" }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
-futures-util = "0.3"
 anyhow = "1"
+crypto_box = { workspace = true }
 dashmap = "6"
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+rcgen = "0.13"
