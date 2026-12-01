@@ -16,8 +16,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use crypto_box::SecretKey;
 use dashmap::DashMap;
-use signet_common::enroll;
 use serde::{Deserialize, Serialize};
+use signet_common::account::{self, AccountDoc};
+use signet_common::enroll;
 use tokio::sync::mpsc;
 
 use signet_common::rotate;
@@ -31,6 +32,25 @@ pub(crate) struct Record {
     pub signing_key: [u8; 32],
     #[serde(default)]
     pub rotation: Option<StoredRotation>,
+    /// Account document epoch. Zero means "not yet published"; registration uses 1.
+    #[serde(default)]
+    pub epoch: u64,
+    /// Mailbox key of every device. Empty means just [`Self::public_key`].
+    #[serde(default)]
+    pub devices: Vec<[u8; 32]>,
+    /// Signature over the account document. Empty for a registration root.
+    #[serde(default)]
+    pub account_signature: Vec<u8>,
+}
+
+impl Record {
+    pub(crate) fn device_keys(&self) -> Vec<[u8; 32]> {
+        if self.devices.is_empty() {
+            vec![self.public_key]
+        } else {
+            self.devices.clone()
+        }
+    }
 }
 
 /// The latest rotation, persisted with the directory.
@@ -65,6 +85,8 @@ pub struct ServerState {
     queues: DashMap<[u8; 32], Vec<QueuedEnvelope>>,
     /// public key -> sender for their live connection (if online).
     online: DashMap<[u8; 32], mpsc::Sender<Message>>,
+    /// Mailbox keys that recently proved possession, with the time in ms.
+    proofs: DashMap<[u8; 32], u64>,
     /// How long to keep undelivered messages.
     ttl: Duration,
     /// Path to the persisted user directory (users.json).
@@ -119,6 +141,7 @@ impl ServerState {
             by_signing: DashMap::new(),
             queues: DashMap::new(),
             online: DashMap::new(),
+            proofs: DashMap::new(),
             ttl,
             users_file,
             queue_file,
@@ -134,6 +157,154 @@ impl ServerState {
     /// Require this invite inside every registration signature.
     pub fn set_invite(&mut self, invite: String) {
         self.invite = invite;
+    }
+
+    /// Open a registration-style seal with the relay challenge key.
+    pub fn open_challenge(
+        &self,
+        mailbox: &[u8; 32],
+        box_nonce: &[u8; 24],
+        ciphertext: &[u8],
+    ) -> Option<[u8; 32]> {
+        enroll::open_challenge(mailbox, &self.challenge_secret, box_nonce, ciphertext)
+    }
+
+    /// Remember that `public_key` just proved possession of its mailbox secret.
+    pub fn note_proof(&self, public_key: [u8; 32]) {
+        self.proofs.insert(public_key, now_ms());
+    }
+
+    fn proof_fresh(&self, public_key: &[u8; 32]) -> bool {
+        const FRESH_MS: u64 = 10 * 60 * 1000;
+        self.proofs
+            .get(public_key)
+            .is_some_and(|at| now_ms().saturating_sub(*at) < FRESH_MS)
+    }
+
+    /// Replace the signed device list for the account that owns `signer_mailbox`.
+    ///
+    /// Returns the mailbox key this connection should stay attached to.
+    /// `None` means the publishing device left the account and its queue was dropped.
+    pub fn publish(
+        &self,
+        signer_mailbox: [u8; 32],
+        epoch: u64,
+        signing_key: [u8; 32],
+        mut devices: Vec<[u8; 32]>,
+        signature: [u8; 64],
+    ) -> Result<Option<[u8; 32]>, String> {
+        devices.sort();
+        devices.dedup();
+        if devices.is_empty() {
+            return Err("device list is empty".into());
+        }
+        let username = self
+            .by_key
+            .get(&signer_mailbox)
+            .map(|u| u.clone())
+            .ok_or_else(|| "not registered".to_string())?;
+        let _guard = self.persist.lock().unwrap();
+        let record = self
+            .records
+            .get(&username)
+            .map(|r| r.clone())
+            .ok_or_else(|| "not registered".to_string())?;
+        let current_epoch = record.epoch.max(1);
+        if epoch != current_epoch + 1 {
+            return Err("stale account epoch".into());
+        }
+        let doc = AccountDoc {
+            epoch,
+            signing_key,
+            devices: devices.clone(),
+        };
+        if !account::verify(&record.signing_key, &signature, &doc) {
+            return Err("bad account signature".into());
+        }
+        let old_devices = record.device_keys();
+        if !old_devices.contains(&signer_mailbox) {
+            return Err("this device is not on the account".into());
+        }
+        for device in &devices {
+            if old_devices.contains(device) {
+                continue;
+            }
+            if !self.proof_fresh(device) {
+                return Err("new device has not proved its mailbox key".into());
+            }
+            if let Some(owner) = self.by_key.get(device) {
+                if owner.as_str() != username {
+                    return Err("mailbox key already registered".into());
+                }
+            }
+        }
+        if signing_key != record.signing_key {
+            if let Some(owner) = self.by_signing.get(&signing_key) {
+                if owner.as_str() != username {
+                    return Err("signing key already registered".into());
+                }
+            }
+        }
+        let added: Vec<[u8; 32]> = devices
+            .iter()
+            .copied()
+            .filter(|d| !old_devices.contains(d))
+            .collect();
+        let removed: Vec<[u8; 32]> = old_devices
+            .iter()
+            .copied()
+            .filter(|d| !devices.contains(d))
+            .collect();
+        // Replacing this phone with exactly one new mailbox key keeps its queue.
+        let moved = if !devices.contains(&signer_mailbox) && added.len() == 1 {
+            Some(added[0])
+        } else {
+            None
+        };
+        if let Some(new_key) = moved {
+            if let Some((_, queue)) = self.queues.remove(&signer_mailbox) {
+                self.queues.insert(new_key, queue);
+            }
+            if let Some((_, tx)) = self.online.remove(&signer_mailbox) {
+                self.online.insert(new_key, tx);
+            }
+        }
+        for key in &removed {
+            if moved != Some(*key) {
+                self.queues.remove(key);
+                self.online.remove(key);
+            }
+            self.by_key.remove(key);
+        }
+        let attached = if devices.contains(&signer_mailbox) {
+            Some(signer_mailbox)
+        } else {
+            moved
+        };
+        if record.signing_key != signing_key {
+            self.by_signing.remove(&record.signing_key);
+        }
+        let public_key = if devices.contains(&record.public_key) {
+            record.public_key
+        } else {
+            devices[0]
+        };
+        self.insert_record(
+            username,
+            Record {
+                public_key,
+                signing_key,
+                rotation: record.rotation,
+                epoch,
+                devices,
+                account_signature: signature.to_vec(),
+            },
+        );
+        if let Err(e) = self.write_users_file() {
+            eprintln!("warning: failed to persist users: {e}");
+        }
+        self.write_queue_file();
+        Ok(attached)
     }
 
     /// Public half of the registration challenge key.
@@ -193,13 +364,9 @@ impl ServerState {
         ) {
             return Err("registration proof failed".into());
         }
-        let opened = enroll::open_challenge(
-            &public_key,
-            &self.challenge_secret,
-            box_nonce,
-            ciphertext,
-        )
-        .ok_or_else(|| "registration proof failed".to_string())?;
+        let opened =
+            enroll::open_challenge(&public_key, &self.challenge_secret, box_nonce, ciphertext)
+                .ok_or_else(|| "registration proof failed".to_string())?;
         if opened != *nonce {
             return Err("registration proof failed".into());
         }
@@ -218,8 +385,7 @@ impl ServerState {
         let data = std::fs::read(&self.users_file).context("read users file")?;
         let value: serde_json::Value = serde_json::from_slice(&data).context("parse users file")?;
         if value.get("records").is_some() {
-            let dir: UserDirectory =
-                serde_json::from_value(value).context("parse user records")?;
+            let dir: UserDirectory = serde_json::from_value(value).context("parse user records")?;
             for (username, record) in dir.records {
                 self.insert_record(username, record);
             }
@@ -233,6 +399,9 @@ impl ServerState {
                         public_key,
                         signing_key: [0u8; 32],
                         rotation: None,
+                        epoch: 1,
+                        devices: vec![public_key],
+                        account_signature: vec![],
                     },
                 );
             }
@@ -242,7 +411,9 @@ impl ServerState {
     }
 
     fn insert_record(&self, username: String, record: Record) {
-        self.by_key.insert(record.public_key, username.clone());
+        for key in record.device_keys() {
+            self.by_key.insert(key, username.clone());
+        }
         if record.signing_key != [0u8; 32] {
             self.by_signing.insert(record.signing_key, username.clone());
         }
@@ -289,10 +460,10 @@ impl ServerState {
             Record {
                 public_key,
                 signing_key,
-                rotation: self
-                    .records
-                    .get(username)
-                    .and_then(|r| r.rotation.clone()),
+                rotation: self.records.get(username).and_then(|r| r.rotation.clone()),
+                epoch: 1,
+                devices: vec![public_key],
+                account_signature: vec![],
             },
         );
         if let Err(e) = self.write_users_file() {
@@ -353,6 +524,13 @@ impl ServerState {
         if let Some((_, tx)) = self.online.remove(&old_public) {
             self.online.insert(new_public, tx);
         }
+        for key in record.device_keys() {
+            if key != old_public && key != new_public {
+                self.queues.remove(&key);
+                self.online.remove(&key);
+                self.by_key.remove(&key);
+            }
+        }
         self.by_key.remove(&old_public);
         if record.signing_key != [0u8; 32] {
             self.by_signing.remove(&record.signing_key);
@@ -367,6 +545,9 @@ impl ServerState {
                     previous_signing_key: record.signing_key,
                     signature: signature.to_vec(),
                 }),
+                epoch: record.epoch.max(1),
+                devices: vec![new_public],
+                account_signature: vec![],
             },
         );
         if let Err(e) = self.write_users_file() {
@@ -484,17 +665,20 @@ impl ServerState {
             if now.saturating_sub(item.queued_at_ms) >= ttl_ms {
                 continue;
             }
-            self.queues.entry(item.recipient).or_default().push(QueuedEnvelope {
-                envelope: Envelope {
-                    id: item.id,
-                    from: item.from,
-                    to: item.to,
-                    created_at: item.created_at,
-                    nonce: item.nonce,
-                    ciphertext: item.ciphertext,
-                },
-                queued_at_ms: item.queued_at_ms,
-            });
+            self.queues
+                .entry(item.recipient)
+                .or_default()
+                .push(QueuedEnvelope {
+                    envelope: Envelope {
+                        id: item.id,
+                        from: item.from,
+                        to: item.to,
+                        created_at: item.created_at,
+                        nonce: item.nonce,
+                        ciphertext: item.ciphertext,
+                    },
+                    queued_at_ms: item.queued_at_ms,
+                });
         }
         Ok(())
     }
@@ -579,7 +763,8 @@ mod tests {
 
     #[tokio::test]
     async fn offline_message_stays_queued_until_acked() {
-        let state = ServerState::new(Duration::from_secs(3600), Path::new("/tmp/echat-test-a")).unwrap();
+        let state =
+            ServerState::new(Duration::from_secs(3600), Path::new("/tmp/echat-test-a")).unwrap();
         let bob_key = [1u8; 32];
         state.register("bob", bob_key, [7u8; 32]);
 
@@ -600,7 +785,8 @@ mod tests {
 
     #[tokio::test]
     async fn online_push_keeps_queued_copy_until_acked() {
-        let state = ServerState::new(Duration::from_secs(3600), Path::new("/tmp/echat-test-b")).unwrap();
+        let state =
+            ServerState::new(Duration::from_secs(3600), Path::new("/tmp/echat-test-b")).unwrap();
         let bob_key = [1u8; 32];
         state.register("bob", bob_key, [7u8; 32]);
 
@@ -630,7 +816,8 @@ mod tests {
 
     #[test]
     fn username_unique_per_key() {
-        let state = ServerState::new(Duration::from_secs(3600), Path::new("/tmp/echat-test-c")).unwrap();
+        let state =
+            ServerState::new(Duration::from_secs(3600), Path::new("/tmp/echat-test-c")).unwrap();
         let key = [1u8; 32];
         assert!(state.register("alice", key, [7u8; 32]));
         // Same username, different key → rejected.
@@ -641,7 +828,8 @@ mod tests {
 
     #[test]
     fn key_unique_per_username() {
-        let state = ServerState::new(Duration::from_secs(3600), Path::new("/tmp/echat-test-d")).unwrap();
+        let state =
+            ServerState::new(Duration::from_secs(3600), Path::new("/tmp/echat-test-d")).unwrap();
         let key = [1u8; 32];
         assert!(state.register("alice", key, [7u8; 32]));
         // Same key, different username → rejected.
@@ -650,7 +838,8 @@ mod tests {
 
     #[test]
     fn resolve_key_to_username() {
-        let state = ServerState::new(Duration::from_secs(3600), Path::new("/tmp/echat-test-e")).unwrap();
+        let state =
+            ServerState::new(Duration::from_secs(3600), Path::new("/tmp/echat-test-e")).unwrap();
         let key = [1u8; 32];
         state.register("alice", key, [7u8; 32]);
         assert_eq!(state.resolve(&key).as_deref(), Some("alice"));
@@ -659,8 +848,8 @@ mod tests {
 
     #[tokio::test]
     async fn rotate_moves_the_queue_and_rejects_a_bad_signature() {
-        use signet_common::rotate;
         use ed25519_dalek::SigningKey;
+        use signet_common::rotate;
 
         let dir = std::env::temp_dir().join(format!("echat-test-rot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -673,8 +862,17 @@ mod tests {
 
         let new_public = [2u8; 32];
         let new_sign = [3u8; 32];
-        let sig = rotate::sign(&signing, "alice", &old_public, &old_sign, &new_public, &new_sign);
-        assert!(state.rotate(old_public, new_public, new_sign, [0u8; 64]).is_err());
+        let sig = rotate::sign(
+            &signing,
+            "alice",
+            &old_public,
+            &old_sign,
+            &new_public,
+            &new_sign,
+        );
+        assert!(state
+            .rotate(old_public, new_public, new_sign, [0u8; 64])
+            .is_err());
         assert_eq!(state.pending_messages(&old_public).len(), 1);
 
         state.rotate(old_public, new_public, new_sign, sig).unwrap();
@@ -719,14 +917,7 @@ mod tests {
         let nonce = [3u8; 32];
         let (box_nonce, ciphertext) =
             enroll::seal_challenge(&mailbox, &state.challenge_public(), &nonce).unwrap();
-        let signature = enroll::sign(
-            &signing,
-            "alice",
-            &public_key,
-            &signing_public,
-            &nonce,
-            "",
-        );
+        let signature = enroll::sign(&signing, "alice", &public_key, &signing_public, &nonce, "");
         state
             .accept_proof(
                 "alice",
@@ -754,6 +945,73 @@ mod tests {
                 &wrong,
             )
             .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn publish_adds_a_proved_device_and_moves_one_queue() {
+        use ed25519_dalek::SigningKey;
+        use signet_common::account::{self, AccountDoc};
+
+        let dir = std::env::temp_dir().join(format!("signet-test-devices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = ServerState::new(Duration::from_secs(3600), &dir).unwrap();
+        let signing = SigningKey::from_bytes(&[9u8; 32]);
+        let sign_pub = signing.verifying_key().to_bytes();
+        let main = [1u8; 32];
+        let extra = [2u8; 32];
+        state.register("alice", main, sign_pub);
+        assert!(state.enqueue(&main, env("kept", main)).await);
+
+        let doc = AccountDoc {
+            epoch: 2,
+            signing_key: sign_pub,
+            devices: vec![main, extra],
+        };
+        let sig = account::sign(&signing, &doc);
+        assert!(state
+            .publish(main, 2, sign_pub, vec![extra, main], sig)
+            .unwrap_err()
+            .contains("proved"));
+        state.note_proof(extra);
+        assert_eq!(
+            state
+                .publish(main, 2, sign_pub, vec![extra, main], sig)
+                .unwrap(),
+            Some(main)
+        );
+        assert_eq!(state.resolve(&extra).as_deref(), Some("alice"));
+
+        state.register("bob", [3u8; 32], [4u8; 32]);
+        state.note_proof([3u8; 32]);
+        let stolen = AccountDoc {
+            epoch: 3,
+            signing_key: sign_pub,
+            devices: vec![main, extra, [3u8; 32]],
+        };
+        let stolen_sig = account::sign(&signing, &stolen);
+        assert!(state
+            .publish(main, 3, sign_pub, stolen.devices, stolen_sig)
+            .is_err());
+
+        let replacement = [8u8; 32];
+        state.note_proof(replacement);
+        let moved = AccountDoc {
+            epoch: 3,
+            signing_key: sign_pub,
+            devices: vec![extra, replacement],
+        };
+        let moved_sig = account::sign(&signing, &moved);
+        assert_eq!(
+            state
+                .publish(main, 3, sign_pub, moved.devices, moved_sig)
+                .unwrap(),
+            Some(replacement)
+        );
+        assert_eq!(state.pending_messages(&replacement).len(), 1);
+        assert!(state.pending_messages(&main).is_empty());
+        assert!(state.resolve(&main).is_none());
+        assert_eq!(state.resolve(&extra).as_deref(), Some("alice"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

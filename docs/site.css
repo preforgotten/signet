@@ -135,3 +135,31 @@ footer.site {
   font-family: var(--sans);
   font-size: 0.9rem;
 }
+body > header.top.wide,
+body > main.wide { max-width: 52rem; }
+.traits {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.7rem;
+  margin: 1.2rem 0 0.2rem;
+  padding: 0;
+  list-style: none;
+}
+.traits li {
+  margin: 0;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.9rem 1rem;
+}
+.traits strong {
+  display: block;
+  font-family: var(--sans);
+  font-weight: 600;
+  font-size: 0.95rem;
+  margin-bottom: 0.25rem;
+}
+.traits span { color: var(--muted); font-size: 1.02rem; }
+@media (max-width: 760px) {
+  .traits { grid-template-columns: 1fr; }
+}

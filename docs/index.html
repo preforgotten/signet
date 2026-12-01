@@ -10,25 +10,64 @@
 <nav class="site">
   <a class="brand" href="index.html" aria-current="page">Signet</a>
   <a href="introduction.html">Introduction</a>
+  <a href="devices.html">Devices</a>
+  <a href="security.html">Security</a>
   <a href="spec.html">Specification</a>
 </nav>
-<header class="top">
+<header class="top wide">
   <p class="kicker">Version 0</p>
   <h1>Signet</h1>
-  <p class="lede">A small protocol for sealed messages. The relay carries the envelopes. It cannot read them.</p>
+  <p class="lede">A messaging protocol that cares about what the encryption actually does.</p>
 </header>
-<main>
+<main class="wide">
+  <p>An envelope is sealed to a mailbox key. The secret half of that key opens it. A relay carries the envelope until the recipient has stored it, and then the envelope is gone. The relay never had the key.</p>
+  <p>Signet keeps the claim lined up with that fact. A later copy of a mailbox secret still opens envelopes that were kept. The protocol says so, and it stays with long-term keys for that reason. The <a href="security.html">security notes</a> are the argument. The <a href="devices.html">device page</a> is how one account spans several phones without pretending they share one secret.</p>
+  <h2>Characteristics</h2>
+  <ul class="traits">
+    <li>
+      <strong>A seal the relay cannot open</strong>
+      <span>The body is <code>crypto_box</code> to the recipient's mailbox key. The relay stores ciphertext, a nonce, and public keys.</span>
+    </li>
+    <li>
+      <strong>A key that means what it says</strong>
+      <span>The mailbox secret opens every envelope sealed to it. Rotation changes which key the next envelopes use.</span>
+    </li>
+    <li>
+      <strong>One mailbox per device</strong>
+      <span>The signing key authorizes the list. Each device has its own queue, including while it is offline.</span>
+    </li>
+    <li>
+      <strong>History that stays on the device</strong>
+      <span>After an envelope is opened, the text is sealed again under a storage key. That key never goes on the wire.</span>
+    </li>
+    <li>
+      <strong>A relay that forgets by default</strong>
+      <span>An acknowledged envelope is deleted, and undelivered mail expires. A note of who sent mail to whom is kept only when both accounts have signed to allow it.</span>
+    </li>
+    <li>
+      <strong>A later key change that stops</strong>
+      <span>The previous signing key signs the next document. After the first pin, sealing to a new key waits until the fingerprints have been compared.</span>
+    </li>
+  </ul>
   <div class="cards">
     <a class="card" href="introduction.html">
-      <h2>Introduction to Signet</h2>
-      <p>Three keys, one message from Alice to Bob, and what happens when a key changes.</p>
+      <h2>Introduction</h2>
+      <p>Three keys, one envelope from one client to another, and what the relay is allowed to see.</p>
+    </a>
+    <a class="card" href="devices.html">
+      <h2>Devices</h2>
+      <p>A signed list of mailbox keys, a queue per device, and what happens if the signing secret is lost.</p>
+    </a>
+    <a class="card" href="security.html">
+      <h2>Security</h2>
+      <p>What each key opens, and why version 0 does not add a ratchet to change the story.</p>
     </a>
     <a class="card" href="spec.html">
       <h2>Specification</h2>
-      <p>Version 0. The frames, the messages, the registration proof, and the seal.</p>
+      <p>Version 0. The frames, the messages, the device list, and the seal.</p>
     </a>
   </div>
-  <p>Signet Chat is the first application built on Signet. A person keeps a mailbox key for sealing, a signing key for replacing that mailbox key, and a storage key that never leaves their computer.</p>
+  <p>Signet Chat is the reference application, and it lives in this repository. The frames are what another implementation has to speak.</p>
 </main>
 <footer class="site">
   The normative text is the <a href="spec.html">specification</a>. The same words are kept in the repository as <code>docs/protocol.md</code>.

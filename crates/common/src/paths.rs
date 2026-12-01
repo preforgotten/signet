@@ -107,7 +107,9 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
         return base_dir();
     }
     if let Some(rest) = s.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
         return home.join(rest);
     }
     path.to_path_buf()

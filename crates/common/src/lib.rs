@@ -4,6 +4,7 @@
 //! mailbox and storage keys, and the `crypto_box` seal used inside an
 //! envelope. The server never sees plaintext.
 
+pub mod account;
 pub mod crypto;
 pub mod enroll;
 pub mod keys;

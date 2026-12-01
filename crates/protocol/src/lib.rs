@@ -3,7 +3,7 @@
 //! This crate is the wire definition: a length-prefixed binary frame and the
 //! message layout inside it. It depends on nothing beyond `std`. A peer
 //! needs a TCP socket and this byte layout. The normative specification is
-//! `docs/protocol.md`. `docs/protocol.html` teaches the same version.
+//! `docs/protocol.md`, and the same text is `docs/spec.html`.
 //!
 //! Cryptographic identities and local key storage live in `signet-common`.
 

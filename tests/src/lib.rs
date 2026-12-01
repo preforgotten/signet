@@ -18,7 +18,10 @@ pub fn build_bins() {
         .args(["build", "-p", "signet-relay", "-p", "signet-chat"])
         .status()
         .expect("spawn cargo build");
-    assert!(status.success(), "cargo build of the client and relay failed");
+    assert!(
+        status.success(),
+        "cargo build of the client and relay failed"
+    );
 }
 
 fn slurp(mut pipe: impl Read + Send + 'static, log: Arc<Mutex<String>>) {
@@ -68,7 +71,12 @@ impl Server {
         Self::spawn(data, invite, tls, true)
     }
 
-    fn spawn(data: PathBuf, invite: Option<&str>, tls: Option<(&Path, &Path)>, _fresh: bool) -> Self {
+    fn spawn(
+        data: PathBuf,
+        invite: Option<&str>,
+        tls: Option<(&Path, &Path)>,
+        _fresh: bool,
+    ) -> Self {
         let port = free_port();
         let mut cmd = Command::new(bin("signet-relay"));
         cmd.arg("--bind")
@@ -184,7 +192,12 @@ impl Home {
     }
 
     pub fn create_user(&self, server: &str, name: &str) {
-        let output = run(self, server, &["user", "create", name], "test-pass\ntest-pass\n");
+        let output = run(
+            self,
+            server,
+            &["user", "create", name],
+            "test-pass\ntest-pass\n",
+        );
         assert!(
             output.status.success(),
             "create {name} failed: {}",
@@ -207,7 +220,10 @@ impl Home {
 
     pub fn register_fails(&self, server: &str, name: &str) -> String {
         let output = run(self, server, &["--user", name, "register"], "test-pass\n");
-        assert!(!output.status.success(), "register {name} unexpectedly succeeded");
+        assert!(
+            !output.status.success(),
+            "register {name} unexpectedly succeeded"
+        );
         text(&output)
     }
 

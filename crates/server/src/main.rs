@@ -1,4 +1,4 @@
-//! The Signet relay. Signet Chat is the first application that speaks to it.
+//! The Signet relay. Signet Chat is the reference application that speaks to it.
 //!
 //! The server is a dumb relay: it only ever sees ciphertext envelopes and
 //! routing metadata. It holds messages in a per-recipient queue until the
@@ -59,8 +59,7 @@ struct Args {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -132,7 +131,18 @@ struct PendingReg {
     nonce: [u8; 32],
 }
 
-fn tls_acceptor(cert_path: &std::path::Path, key_path: &std::path::Path) -> Result<tokio_rustls::TlsAcceptor> {
+enum Pending {
+    Register(PendingReg),
+    Prove {
+        public_key: [u8; 32],
+        nonce: [u8; 32],
+    },
+}
+
+fn tls_acceptor(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> Result<tokio_rustls::TlsAcceptor> {
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
@@ -162,11 +172,7 @@ fn load_key(path: &std::path::Path) -> Result<rustls::pki_types::PrivateKeyDer<'
 }
 
 /// Handle one connection. `stream` is a plain TCP socket or a TLS stream.
-async fn handle_connection<S>(
-    state: Arc<ServerState>,
-    stream: S,
-    addr: SocketAddr,
-) -> Result<()>
+async fn handle_connection<S>(state: Arc<ServerState>, stream: S, addr: SocketAddr) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -177,12 +183,14 @@ where
 
     // The public key this connection is registered as, if any.
     let mut my_key: Option<[u8; 32]> = None;
+    // Mailbox key proved on this connection, so it can attach without a new username.
+    let mut proved: Option<[u8; 32]> = None;
 
     // Whether the version handshake has completed.
     let mut handshaken = false;
 
     // A register request waiting for its proof.
-    let mut pending: Option<PendingReg> = None;
+    let mut pending: Option<Pending> = None;
 
     // Task that drains the outgoing channel to the socket.
     let sink_task = tokio::spawn(async move {
@@ -242,13 +250,15 @@ where
                         .await;
                     continue;
                 }
-                pending = Some(PendingReg {
+                pending = Some(Pending::Register(PendingReg {
                     username: u,
                     public_key,
                     signing_key,
                     nonce: signet_common::enroll::fresh_nonce(),
-                });
-                let challenge = pending.as_ref().unwrap();
+                }));
+                let Pending::Register(challenge) = pending.as_ref().unwrap() else {
+                    continue;
+                };
                 let _ = tx
                     .send(Message::RegisterChallenge {
                         nonce: challenge.nonce,
@@ -261,7 +271,7 @@ where
                 ciphertext,
                 signature,
             } => {
-                let Some(challenge) = pending.as_ref() else {
+                let Some(Pending::Register(challenge)) = pending.as_ref() else {
                     let _ = tx
                         .send(Message::RegisterError {
                             reason: "no registration in progress".into(),
@@ -297,6 +307,12 @@ where
                         username: u,
                         public_key: found.as_ref().map(|r| r.public_key),
                         signing_key: found.as_ref().map(|r| r.signing_key),
+                        devices: found.as_ref().map(|r| r.device_keys()).unwrap_or_default(),
+                        epoch: found.as_ref().map(|r| r.epoch.max(1)).unwrap_or(0),
+                        account_signature: found
+                            .as_ref()
+                            .map(|r| r.account_signature.clone())
+                            .unwrap_or_default(),
                         rotation: found.and_then(|r| {
                             r.rotation.and_then(|rot| {
                                 let signature: [u8; 64] = rot.signature.try_into().ok()?;
@@ -309,6 +325,100 @@ where
                         }),
                     })
                     .await;
+            }
+            Message::Prove { public_key } => {
+                pending = Some(Pending::Prove {
+                    public_key,
+                    nonce: signet_common::enroll::fresh_nonce(),
+                });
+                let Pending::Prove { nonce, .. } = pending.as_ref().unwrap() else {
+                    continue;
+                };
+                let _ = tx
+                    .send(Message::RegisterChallenge {
+                        nonce: *nonce,
+                        challenge_key: state.challenge_public(),
+                    })
+                    .await;
+            }
+            Message::ProveFinish {
+                box_nonce,
+                ciphertext,
+            } => {
+                let Some((public_key, nonce)) = (match pending.as_ref() {
+                    Some(Pending::Prove { public_key, nonce }) => Some((*public_key, *nonce)),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let opened = state.open_challenge(&public_key, &box_nonce, &ciphertext);
+                if opened == Some(nonce) {
+                    state.note_proof(public_key);
+                    proved = Some(public_key);
+                    pending = None;
+                    let _ = tx.send(Message::ProveOk).await;
+                } else {
+                    let _ = tx
+                        .send(Message::PublishError {
+                            reason: "device proof failed".into(),
+                        })
+                        .await;
+                }
+            }
+            Message::Publish {
+                epoch,
+                signing_key,
+                devices,
+                signature,
+            } => {
+                let Some(current) = my_key else {
+                    let _ = tx
+                        .send(Message::PublishError {
+                            reason: "not registered".into(),
+                        })
+                        .await;
+                    continue;
+                };
+                match state.publish(current, epoch, signing_key, devices, signature) {
+                    Ok(Some(attached)) => {
+                        my_key = Some(attached);
+                        state.connect(&attached, tx.clone());
+                        let _ = tx.send(Message::PublishOk).await;
+                    }
+                    Ok(None) => {
+                        if let Some(k) = my_key.take() {
+                            state.disconnect(&k);
+                        }
+                        let _ = tx.send(Message::PublishOk).await;
+                    }
+                    Err(reason) => {
+                        let _ = tx.send(Message::PublishError { reason }).await;
+                    }
+                }
+            }
+            Message::Attach { username } => {
+                let Some(key) = proved else {
+                    let _ = tx
+                        .send(Message::AttachError {
+                            reason: "prove the mailbox key first".into(),
+                        })
+                        .await;
+                    continue;
+                };
+                let on_account = state
+                    .lookup(&username)
+                    .is_some_and(|record| record.device_keys().contains(&key));
+                if on_account {
+                    my_key = Some(key);
+                    state.connect(&key, tx.clone());
+                    let _ = tx.send(Message::AttachOk).await;
+                } else {
+                    let _ = tx
+                        .send(Message::AttachError {
+                            reason: "this mailbox key is not on the account".into(),
+                        })
+                        .await;
+                }
             }
             Message::Rotate {
                 public_key,
@@ -484,14 +594,7 @@ mod tests {
             }) => (nonce, challenge_key),
             other => panic!("expected challenge, got {other:?}"),
         };
-        let signature = enroll::sign(
-            signing,
-            username,
-            &public_key,
-            &signing_key,
-            &nonce,
-            "",
-        );
+        let signature = enroll::sign(signing, username, &public_key, &signing_key, &nonce, "");
         let (box_nonce, ciphertext) =
             enroll::seal_challenge(mailbox, &challenge_key, &nonce).unwrap();
         write_frame(
@@ -512,16 +615,14 @@ mod tests {
 
     #[tokio::test]
     async fn undelivered_mail_survives_restart() {
-        let dir = std::env::temp_dir().join(format!(
-            "echat-test-session-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("echat-test-session-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state = Arc::new(ServerState::new(Duration::from_secs(3600), &dir).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-        let conns: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::new(StdMutex::new(Vec::new()));
+        let conns: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>> =
+            Arc::new(StdMutex::new(Vec::new()));
         let accept_state = state.clone();
         let accept_conns = conns.clone();
         let accept = tokio::spawn(async move {
@@ -622,8 +723,9 @@ mod tests {
         });
 
         let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(&cert_path).unwrap()))
-        {
+        for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(
+            std::fs::File::open(&cert_path).unwrap(),
+        )) {
             roots.add(cert.unwrap()).unwrap();
         }
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());

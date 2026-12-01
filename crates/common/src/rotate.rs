@@ -38,13 +38,7 @@ pub fn sign(
     new_public: &[u8; 32],
     new_signing: &[u8; 32],
 ) -> [u8; 64] {
-    let msg = statement(
-        username,
-        old_public,
-        old_signing,
-        new_public,
-        new_signing,
-    );
+    let msg = statement(username, old_public, old_signing, new_public, new_signing);
     signing_key.sign(&msg).to_bytes()
 }
 
@@ -63,13 +57,7 @@ pub fn verify(
     let sig = Signature::from_bytes(signature);
     verifying
         .verify(
-            &statement(
-                username,
-                old_public,
-                old_signing,
-                new_public,
-                new_signing,
-            ),
+            &statement(username, old_public, old_signing, new_public, new_signing),
             &sig,
         )
         .is_ok()

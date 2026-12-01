@@ -39,19 +39,25 @@ use crate::db::{key_hex, Store};
 
 /// Commands the main loop sends to the reader task.
 pub enum ClientMsg {
-    /// Send a message. The key was already checked against the local pin.
+    /// Send a message. One envelope is sealed to each confirmed device key.
     Send {
         recipient: String,
-        recipient_key: [u8; 32],
+        recipient_keys: Vec<[u8; 32]>,
         body: String,
     },
 }
+
+/// Prefix of a sealed account-key grant. The next 32 bytes are the signing seed.
+pub const GRANT_PREFIX: &[u8] = b"signet.grant.v0\0";
 
 /// A directory entry returned by lookup.
 pub struct FoundUser {
     pub public_key: [u8; 32],
     pub signing_key: [u8; 32],
     pub rotation: Option<Rotation>,
+    pub devices: Vec<[u8; 32]>,
+    pub epoch: u64,
+    pub account_signature: Vec<u8>,
 }
 
 /// Accept `host:port`. A leading `ws://` or `wss://` is stripped so an old
@@ -201,17 +207,17 @@ where
     }
 }
 
-/// Connect to the relay, perform the version handshake, and register.
+/// Connect to the relay, perform the version handshake, and attach this device.
 async fn connect(relay: &Relay, id: &Identity) -> Result<Conn> {
     let mut stream = connect_io(relay).await?;
     handshake(&mut stream).await?;
 
-    prove_registration(&mut stream, relay, id).await?;
+    open_session(&mut stream, relay, id).await?;
     Ok(stream)
 }
 
-/// Send `register` and answer the challenge. Returns after `register_ok`.
-async fn prove_registration<S>(stream: &mut S, relay: &Relay, id: &Identity) -> Result<()>
+/// Register this mailbox key, or attach it when the username already has a device list.
+async fn open_session<S>(stream: &mut S, relay: &Relay, id: &Identity) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -255,11 +261,61 @@ where
                 .context("send registration proof")?;
             }
             Message::RegisterOk => return Ok(()),
+            Message::RegisterError { reason } if reason == "username or key already registered" => {
+                return attach_device(stream, id).await;
+            }
             Message::RegisterError { reason } => anyhow::bail!("registration failed: {reason}"),
             _ => {}
         }
     }
     anyhow::bail!("connection closed before registration completed")
+}
+
+/// Prove this mailbox key and attach the connection to an account that already lists it.
+async fn attach_device<S>(stream: &mut S, id: &Identity) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let public_key = id.public_key.to_bytes();
+    write_frame(stream, &Message::Prove { public_key })
+        .await
+        .context("send device proof")?;
+    while let Some(msg) = read_frame(stream).await? {
+        match msg {
+            Message::RegisterChallenge {
+                nonce,
+                challenge_key,
+            } => {
+                let (box_nonce, ciphertext) =
+                    enroll::seal_challenge(&id.secret_key, &challenge_key, &nonce)
+                        .context("seal device proof")?;
+                write_frame(
+                    stream,
+                    &Message::ProveFinish {
+                        box_nonce,
+                        ciphertext,
+                    },
+                )
+                .await
+                .context("send device proof finish")?;
+            }
+            Message::ProveOk => {
+                write_frame(
+                    stream,
+                    &Message::Attach {
+                        username: id.username.clone(),
+                    },
+                )
+                .await
+                .context("send attach")?;
+            }
+            Message::AttachOk => return Ok(()),
+            Message::AttachError { reason } => anyhow::bail!("attach failed: {reason}"),
+            Message::PublishError { reason } => anyhow::bail!("device proof failed: {reason}"),
+            _ => {}
+        }
+    }
+    anyhow::bail!("connection closed before this device attached")
 }
 
 /// Register with the relay (one-shot, used by the `register` command).
@@ -285,15 +341,26 @@ pub async fn lookup(relay: &Relay, username: &str) -> Result<Option<FoundUser>> 
             public_key,
             signing_key,
             rotation,
+            devices,
+            epoch,
+            account_signature,
             ..
         } = msg
         {
             return Ok(match (public_key, signing_key) {
                 (Some(public_key), Some(signing_key)) if signing_key != [0u8; 32] => {
+                    let devices = if devices.is_empty() {
+                        vec![public_key]
+                    } else {
+                        devices
+                    };
                     Some(FoundUser {
                         public_key,
                         signing_key,
                         rotation,
+                        devices,
+                        epoch,
+                        account_signature,
                     })
                 }
                 _ => None,
@@ -301,6 +368,112 @@ pub async fn lookup(relay: &Relay, username: &str) -> Result<Option<FoundUser>> 
         }
     }
     Ok(None)
+}
+
+/// Prove this device's mailbox key so a holder of the account signing secret can add it.
+pub async fn prove_device(relay: &Relay, id: &Identity) -> Result<()> {
+    let mut stream = connect_io(relay).await?;
+    handshake(&mut stream).await?;
+    let public_key = id.public_key.to_bytes();
+    write_frame(&mut stream, &Message::Prove { public_key })
+        .await
+        .context("send device proof")?;
+    while let Some(msg) = read_frame(&mut stream).await? {
+        match msg {
+            Message::RegisterChallenge {
+                nonce,
+                challenge_key,
+            } => {
+                let (box_nonce, ciphertext) =
+                    enroll::seal_challenge(&id.secret_key, &challenge_key, &nonce)
+                        .context("seal device proof")?;
+                write_frame(
+                    &mut stream,
+                    &Message::ProveFinish {
+                        box_nonce,
+                        ciphertext,
+                    },
+                )
+                .await
+                .context("send device proof finish")?;
+            }
+            Message::ProveOk => return Ok(()),
+            Message::PublishError { reason } => anyhow::bail!("device proof failed: {reason}"),
+            _ => {}
+        }
+    }
+    anyhow::bail!("connection closed before device proof completed")
+}
+
+/// Publish the next account document. `signing_key` is the account key that signs it.
+pub async fn publish_account(
+    relay: &Relay,
+    id: &Identity,
+    epoch: u64,
+    signing_key: [u8; 32],
+    devices: Vec<[u8; 32]>,
+) -> Result<()> {
+    use signet_common::account::{self, AccountDoc};
+    let doc = AccountDoc {
+        epoch,
+        signing_key,
+        devices: devices.clone(),
+    };
+    let signature = account::sign(&id.signing_key, &doc);
+    let mut stream = connect(relay, id).await?;
+    write_frame(
+        &mut stream,
+        &Message::Publish {
+            epoch,
+            signing_key,
+            devices,
+            signature,
+        },
+    )
+    .await
+    .context("send account document")?;
+    while let Some(msg) = read_frame(&mut stream).await? {
+        match msg {
+            Message::PublishOk => return Ok(()),
+            Message::PublishError { reason } => anyhow::bail!("device list rejected: {reason}"),
+            _ => {}
+        }
+    }
+    anyhow::bail!("connection closed before the device list was accepted")
+}
+
+/// Seal the account signing secret to one device mailbox key.
+pub async fn send_grant(relay: &Relay, id: &Identity, device_key: [u8; 32]) -> Result<()> {
+    let mut body = GRANT_PREFIX.to_vec();
+    body.extend_from_slice(&id.signing_key.to_bytes());
+    let mut stream = connect(relay, id).await?;
+    let recipient_pk = crypto_box::PublicKey::from(device_key);
+    let sealed = crypto::seal(&body, &recipient_pk, &id.secret_key)?;
+    let envelope = Envelope {
+        id: uuid::Uuid::new_v4().to_string(),
+        from: id.public_key.to_bytes(),
+        to: device_key,
+        created_at: chrono::Utc::now().timestamp_millis() as u64,
+        nonce: sealed.nonce,
+        ciphertext: sealed.ciphertext,
+    };
+    write_frame(
+        &mut stream,
+        &Message::Send {
+            to: device_key,
+            envelope,
+        },
+    )
+    .await
+    .context("send account grant")?;
+    while let Some(msg) = read_frame(&mut stream).await? {
+        match msg {
+            Message::SendOk { .. } => return Ok(()),
+            Message::SendError { reason, .. } => anyhow::bail!("grant failed: {reason}"),
+            _ => {}
+        }
+    }
+    anyhow::bail!("connection closed before the grant was accepted")
 }
 
 /// Publish a new mailbox key and a new signing key, signed by the current one.
@@ -418,7 +591,10 @@ pub async fn run_reader(
         let conn = match connect(&relay, &id).await {
             Ok(c) => c,
             Err(e) => {
-                warn!("connect failed: {e:#}; retrying in {}ms", backoff.as_millis());
+                warn!(
+                    "connect failed: {e:#}; retrying in {}ms",
+                    backoff.as_millis()
+                );
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(30));
                 continue;
@@ -441,6 +617,8 @@ struct PendingSend {
     /// Recipient's username — used for display.
     recipient_name: String,
     body: String,
+    /// Only the first device copy is written into the local history.
+    keep_local: bool,
 }
 
 /// Run one connected session. Returns true if the main loop closed `rx`
@@ -497,13 +675,15 @@ async fn session(
                             }
                             Message::SendOk { id: msg_id } => {
                                 if let Some(p) = pending.remove(&msg_id) {
-                                    let _ = store.save_outgoing(
-                                        &key_hex(&id.public_key.to_bytes()),
-                                        &p.recipient_key,
-                                        &p.body,
-                                    );
-                                    println!("sent to {}", p.recipient_name);
-                                    print_prompt();
+                                    if p.keep_local {
+                                        let _ = store.save_outgoing(
+                                            &key_hex(&id.public_key.to_bytes()),
+                                            &p.recipient_key,
+                                            &p.body,
+                                        );
+                                        println!("sent to {}", p.recipient_name);
+                                        print_prompt();
+                                    }
                                 }
                             }
                             Message::SendError { id: msg_id, reason } => {
@@ -520,9 +700,22 @@ async fn session(
             }
             cmd = rx.recv() => {
                 match cmd {
-                    Some(ClientMsg::Send { recipient, recipient_key, body }) => {
-                        if let Err(e) = send_over(&mut writer, id, store, &recipient, recipient_key, &body, pending).await {
-                            warn!("failed to send to {recipient}: {e:#}");
+                    Some(ClientMsg::Send { recipient, recipient_keys, body }) => {
+                        for (i, recipient_key) in recipient_keys.iter().enumerate() {
+                            if let Err(e) = send_over(
+                                &mut writer,
+                                id,
+                                store,
+                                &recipient,
+                                *recipient_key,
+                                &body,
+                                i == 0,
+                                pending,
+                            )
+                            .await
+                            {
+                                warn!("failed to send to {recipient}: {e:#}");
+                            }
                         }
                     }
                     None => break true,
@@ -545,6 +738,7 @@ async fn send_over<W>(
     recipient: &str,
     pk_bytes: [u8; 32],
     body: &str,
+    keep_local: bool,
     pending: &mut std::collections::HashMap<String, PendingSend>,
 ) -> Result<()>
 where
@@ -574,6 +768,7 @@ where
             recipient_key: key_hex(&pk_bytes),
             recipient_name: recipient.to_string(),
             body: body.to_string(),
+            keep_local,
         },
     );
 
@@ -600,7 +795,12 @@ fn print_prompt() {
 ///
 /// Returns true only when the body is in the local store. The caller acks
 /// only in that case.
-async fn handle_deliver(id: &Identity, store: &Store, relay: &Relay, envelope: &Envelope) -> bool {
+async fn handle_deliver(
+    id: &mut Identity,
+    store: &Store,
+    relay: &Relay,
+    envelope: &Envelope,
+) -> bool {
     let sealed = signet_common::crypto::SealedMessage {
         sender_pk: envelope.from,
         nonce: envelope.nonce,
@@ -614,16 +814,27 @@ async fn handle_deliver(id: &Identity, store: &Store, relay: &Relay, envelope: &
     });
     match opened {
         Ok(plaintext) => {
-            let body = String::from_utf8_lossy(&plaintext).into_owned();
             let from_hex = key_hex(&envelope.from);
             let to_hex = key_hex(&envelope.to);
-            if let Err(e) = store.save_incoming(
-                &envelope.id,
-                &from_hex,
-                &to_hex,
-                &body,
-                envelope.created_at,
-            ) {
+            if plaintext.starts_with(GRANT_PREFIX) && plaintext.len() >= GRANT_PREFIX.len() + 32 {
+                let seed_bytes = &plaintext[GRANT_PREFIX.len()..GRANT_PREFIX.len() + 32];
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(seed_bytes);
+                if let Err(e) = id.adopt_account_key(seed) {
+                    warn!("failed to store the account signing key: {e}");
+                    return false;
+                }
+                println!(
+                    "\nThis phone can now change the account. It holds the only new copy of the signing secret unless another device still has one."
+                );
+                println!("Signing fingerprint: {}", id.signing_fingerprint());
+                print_prompt();
+                return true;
+            }
+            let body = String::from_utf8_lossy(&plaintext).into_owned();
+            if let Err(e) =
+                store.save_incoming(&envelope.id, &from_hex, &to_hex, &body, envelope.created_at)
+            {
                 warn!("failed to store message {}: {e:#}", envelope.id);
                 return false;
             }
@@ -641,7 +852,10 @@ async fn handle_deliver(id: &Identity, store: &Store, relay: &Relay, envelope: &
             true
         }
         Err(e) => {
-            warn!("failed to decrypt message from key {:?}: {e}", &envelope.from[..4]);
+            warn!(
+                "failed to decrypt message from key {:?}: {e}",
+                &envelope.from[..4]
+            );
             false
         }
     }

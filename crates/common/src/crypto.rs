@@ -61,7 +61,13 @@ pub fn seal(
     let nonce = crypto_box::Nonce::from_slice(&nonce_bytes);
 
     // No AAD: crypto_box does not support associated data.
-    let ciphertext = box_.encrypt(nonce, Payload { msg: plaintext, aad: &[] })?;
+    let ciphertext = box_.encrypt(
+        nonce,
+        Payload {
+            msg: plaintext,
+            aad: &[],
+        },
+    )?;
 
     Ok(SealedMessage {
         sender_pk: sender_secret.public_key().to_bytes(),
@@ -82,7 +88,13 @@ pub fn open(
     let box_ = ChaChaBox::new(&sender_pk, our_secret);
 
     let nonce = crypto_box::Nonce::from_slice(&sealed.nonce);
-    let plaintext = box_.decrypt(nonce, Payload { msg: &sealed.ciphertext, aad: &[] })?;
+    let plaintext = box_.decrypt(
+        nonce,
+        Payload {
+            msg: &sealed.ciphertext,
+            aad: &[],
+        },
+    )?;
     Ok(Zeroizing::new(plaintext))
 }
 

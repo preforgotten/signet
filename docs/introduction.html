@@ -10,6 +10,8 @@
 <nav class="site">
   <a class="brand" href="index.html">Signet</a>
   <a href="introduction.html" aria-current="page">Introduction</a>
+  <a href="devices.html">Devices</a>
+  <a href="security.html">Security</a>
   <a href="spec.html">Specification</a>
 </nav>
 <div class="page">
@@ -19,6 +21,8 @@
   <a href="#queue">The queue</a>
   <a href="#tls">TLS</a>
   <a href="#rotate">Changing keys</a>
+  <a href="#devices">Devices</a>
+  <a href="#seal">The seal</a>
   <a href="#bytes">The bytes</a>
   <a href="#messages">Messages</a>
 </nav>
@@ -26,7 +30,7 @@
 <header class="top">
   <p class="kicker">Introduction</p>
   <h1>A relay that cannot read the mail</h1>
-  <p class="lede">Two people, three keys, and a server that only stores sealed envelopes. The exact bytes are in the <a href="spec.html">specification</a>.</p>
+  <p class="lede">Three keys, one sealed envelope, and a relay that stores it until the recipient has. The exact bytes are in the <a href="spec.html">specification</a>.</p>
 </header>
 <main>
   <h2 id="keys">Three keys</h2>
@@ -34,11 +38,11 @@
   <div class="cards">
     <div class="card">
       <h3>Mailbox key</h3>
-      <p>An X25519 key pair. Friends use the public half to seal a message to you. Your private half opens those envelopes. The relay stores the public half next to your username.</p>
+      <p>An X25519 key pair, one per device. Other clients use the public half to seal a message to you. Your private half opens those envelopes. The relay stores the public half next to your username.</p>
     </div>
     <div class="card">
       <h3>Signing key</h3>
-      <p>An Ed25519 key pair. It does not encrypt anything. When you replace the mailbox key, this key signs the replacement so friends can see the change came from the previous you.</p>
+      <p>An Ed25519 key pair, one per account. It does not encrypt anything. It signs the device list and the next signing key, so a client that pinned the previous key can see the change came from that key.</p>
     </div>
     <div class="card">
       <h3>Storage key</h3>
@@ -51,7 +55,7 @@
   <ol>
     <li>Alice's client opens a TCP connection, with TLS if she was given the relay's certificate, and says hello, version 0. The relay agrees, or it closes.</li>
     <li>She sends her username and both public keys. The relay answers with a fresh nonce and its challenge key. She signs that nonce with her signing key, and seals the same nonce to the challenge key with her mailbox key. The relay attaches this connection only after both checks succeed. If the relay was started with an invite, that invite is inside the signature.</li>
-    <li>She looks up <code>bob</code>. The relay returns Bob's two public keys. The first time, Alice's client pins them. Later, if they differ from the pin, it stops and asks her.</li>
+    <li>She looks up <code>bob</code>. The relay returns his signing key and the mailbox key of each of his devices. The first time, Alice's client pins those keys and sends. Later, if a key differs from the pin, it stops and asks her.</li>
     <li>She seals the words "hello" to Bob's mailbox key. The seal is a shared secret between her mailbox key and his. A fresh 24-byte nonce is used once. The relay receives the ciphertext, the nonce, and the two public keys. It cannot rebuild the shared secret.</li>
     <li>The relay puts that envelope in Bob's queue. If Bob is online it also pushes a copy. The queue copy stays.</li>
     <li>Bob opens it with his mailbox key, seals the words under his storage key, writes that to his database, and acks. The relay deletes its copy.</li>
@@ -64,6 +68,7 @@
   <h2 id="queue">If the connection drops</h2>
   <p>An envelope leaves the queue only when Bob acks it, or when it expires. The reference relay expires undelivered mail after 7 days. It writes the queue to <code>queue.json</code> as mail arrives and as acks come in. Restarting the relay loads envelopes that are still inside those 7 days. The username directory is <code>users.json</code> and survives a restart too.</p>
   <p>On the next connection Bob sends <code>sync</code>. The relay delivers everything still queued, including mail that was waiting through a restart. If he already saved one of those ids, he saves it again as a no-op, and he still acks. An ack deletes that envelope from <code>queue.json</code>.</p>
+  <p>That deletion is the default memory of a send. A note naming who sent mail to whom, and when, is kept only when both accounts have signed to allow it. Either account can stop further notes alone. Erasing notes already kept takes both signatures, because those notes were recorded under both. The note has no message count and no plaintext. Version 0 defines no frames for it, so a version 0 relay keeps none. The rule is in the <a href="security.html#log">security notes</a>.</p>
 
   <h2 id="tls">TLS</h2>
   <p>TLS wraps the TCP socket. The frames inside are the same bytes either way. The relay turns it on with a certificate and a private key. The client turns it on by being given that certificate, or the CA that signed it, and trusts nothing else. The name in the certificate has to be the host the client dials.</p>
@@ -74,13 +79,19 @@
   <ol>
     <li>Alice runs <code>rotate</code>. Her client makes a new mailbox key and a new signing key.</li>
     <li>The old signing key signs a statement that names her username, the old pair, and the new pair.</li>
-    <li>The relay checks that signature. Then, in one step, her username points at the new keys, and any envelopes still queued move with them.</li>
+    <li>The relay checks that signature. Then, in one step, her username points at the new keys, any other device is dropped, and envelopes still queued on the old mailbox key move with the new one.</li>
     <li>Those waiting envelopes were sealed to the old mailbox key. Her client keeps that secret until the next rotation, so a later sync can still open them. An envelope she cannot store stays on the relay.</li>
-    <li>Bob's client sees new keys on the next lookup. If the signature matches the signing key he pinned, it asks him to compare the new fingerprints with Alice before it will encrypt to her. If the signature does not match, it asks whether this is a different person. It does not call that a rotation.</li>
+    <li>Bob's client sees new keys on the next lookup. If the signature matches the signing key he pinned, it asks him to compare the new fingerprints with Alice before it will encrypt to her. If the signature does not match, it refuses the change.</li>
   </ol>
   <div class="callout warn">
     <p>A stolen signing key can produce a valid signature. The fingerprint check is the step that tells Bob which replacement is really Alice. A stolen mailbox key can still open old envelopes that were sealed to it and saved by someone else. Rotation protects the next envelopes.</p>
   </div>
+
+  <h2 id="devices">More than one device</h2>
+  <p>Each device has its own mailbox key and its own queue. The signing key signs the list. A sender seals one copy of a message to each device they have confirmed. A device that is offline still has its queue for 7 days. The full picture, including what happens when the signing secret is lost, is on the <a href="devices.html">devices page</a>.</p>
+
+  <h2 id="seal">The seal stays a seal</h2>
+  <p>The mailbox secret opens every envelope sealed to that key, including a copy someone saved and opened later. Version 0 keeps that as the property, and does not add a per-message key in order to say something else. The <a href="security.html">security notes</a> are why that lines up with the encryption, and what a storage key changes about the copy on disk.</p>
 
   <h2 id="bytes">The bytes, briefly</h2>
   <p>A frame is four big-endian bytes of length, then that many bytes of body. The body is at most 1 MiB. The first body byte is the message number. These bytes are what sits inside TLS, when TLS is on.</p>
@@ -99,7 +110,7 @@ That is hello.</code></pre>
   <p>The seal itself is <code>crypto_box</code> with ChaCha20: X25519, then the RustCrypto ChaCha box, empty associated data, 16-byte tag in front of the ciphertext, nonce carried beside it. The steps are written out in the <a href="spec.html#sealed-payload">specification</a>.</p>
 
   <h2 id="messages">The messages, in groups</h2>
-  <p>You do not need all 23 at once. They fall into four groups.</p>
+  <p>You do not need all 32 at once. They fall into five groups.</p>
   <table>
     <thead><tr><th></th><th>Numbers</th><th>What the group is for</th></tr></thead>
     <tbody>
@@ -107,9 +118,10 @@ That is hello.</code></pre>
       <tr><td>Directory</td><td>4–12, 22–23</td><td>Publish a username and two public keys, after proving both private keys. Look up a name, or a key, or list names.</td></tr>
       <tr><td>Mail</td><td>13–18</td><td>Queue an envelope, deliver it, ack it, or ask for whatever is still queued.</td></tr>
       <tr><td>Rotation</td><td>19–21</td><td>Replace both public keys. The signature is checked. The queue moves to the new mailbox key.</td></tr>
+      <tr><td>Devices</td><td>24–32</td><td>Prove a new mailbox key, publish the signed list, or attach a phone that is already on the list.</td></tr>
     </tbody>
   </table>
-  <p>Lookup, resolve, and list work before register. Send, ack, sync, and rotate do not. They are ignored until this connection has registered.</p>
+  <p>Lookup, resolve, and list work before register. Send, ack, and sync do nothing until this connection has registered or attached.</p>
   <p>Send is addressed to a mailbox key, not a username. The relay rewrites the envelope's sender field to the mailbox key this connection registered, then queues it. If that recipient key is unknown, the answer is an error and nothing is stored.</p>
 
   <h2>What never goes on the wire</h2>
@@ -118,7 +130,7 @@ That is hello.</code></pre>
 </div>
 </div>
 <footer class="site">
-  <a href="index.html">Signet</a> · <a href="spec.html">Specification</a>
+  <a href="index.html">Signet</a> · <a href="devices.html">Devices</a> · <a href="security.html">Security</a> · <a href="spec.html">Specification</a>
 </footer>
 </body>
 </html>

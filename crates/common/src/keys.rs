@@ -111,7 +111,11 @@ impl Identity {
 
     /// Replace the mailbox and signing keys. The old mailbox key is kept
     /// until [`Self::clear_previous`] so envelopes sealed to it can still open.
-    pub fn commit_rotation(&mut self, new_secret: SecretKey, new_signing: SigningKey) -> Result<(), KeyError> {
+    pub fn commit_rotation(
+        &mut self,
+        new_secret: SecretKey,
+        new_signing: SigningKey,
+    ) -> Result<(), KeyError> {
         let old_public = self.public_key.to_bytes();
         let old_secret = std::mem::replace(&mut self.secret_key, new_secret);
         self.previous_public = Some(old_public);
@@ -119,6 +123,14 @@ impl Identity {
         self.public_key = self.secret_key.public_key();
         self.signing_public = new_signing.verifying_key().to_bytes();
         self.signing_key = new_signing;
+        self.save()
+    }
+
+    /// Install the account signing secret received in a grant.
+    pub fn adopt_account_key(&mut self, seed: [u8; 32]) -> Result<(), KeyError> {
+        let signing = SigningKey::from_bytes(&seed);
+        self.signing_public = signing.verifying_key().to_bytes();
+        self.signing_key = signing;
         self.save()
     }
 
@@ -141,9 +153,10 @@ impl Identity {
                 &self.wrap_key,
             )),
             previous_public_key: self.previous_public,
-            previous_secret_enc: self.previous_secret.as_ref().map(|secret| {
-                encrypt_with_nonce(&secret.to_bytes(), &self.wrap_key)
-            }),
+            previous_secret_enc: self
+                .previous_secret
+                .as_ref()
+                .map(|secret| encrypt_with_nonce(&secret.to_bytes(), &self.wrap_key)),
             storage_key_enc: Some(encrypt_with_nonce(
                 self.storage_key.as_slice(),
                 &self.wrap_key,
@@ -302,7 +315,7 @@ fn derive_key(kdf_hash: &str) -> Zeroizing<[u8; 32]> {
 
 /// Encrypt the private key bytes with the derived key (XChaCha20-Poly1305).
 fn encrypt_private_key(secret: &SecretKey, key: &[u8; 32]) -> Vec<u8> {
-    use chacha20poly1305::{KeyInit, aead::Aead};
+    use chacha20poly1305::{aead::Aead, KeyInit};
     let cipher = XChaCha20Poly1305::new(key.into());
     cipher
         .encrypt(
@@ -373,7 +386,7 @@ fn decrypt_storage_key(enc: &[u8], key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>
 
 /// Decrypt the private key bytes.
 fn decrypt_private_key(enc: &[u8], key: &[u8; 32]) -> Result<SecretKey, KeyError> {
-    use chacha20poly1305::{KeyInit, aead::Aead};
+    use chacha20poly1305::{aead::Aead, KeyInit};
     let cipher = XChaCha20Poly1305::new(key.into());
     let plaintext = cipher
         .decrypt(&chacha20poly1305::XNonce::default(), enc)
@@ -408,7 +421,8 @@ mod tests {
 
     #[test]
     fn legacy_identity_gains_a_storage_key() {
-        let dir = std::env::temp_dir().join(format!("echat-key-test-legacy-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("echat-key-test-legacy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("key.json");
 

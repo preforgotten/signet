@@ -67,6 +67,9 @@ pub fn encode_body(msg: &Message) -> std::io::Result<Vec<u8>> {
             public_key,
             signing_key,
             rotation,
+            devices,
+            epoch,
+            account_signature,
         } => {
             w.u8(tag::LOOKUP_RESULT);
             w.str(username)?;
@@ -81,6 +84,16 @@ pub fn encode_body(msg: &Message) -> std::io::Result<Vec<u8>> {
                     w.bytes(&rot.signature);
                 }
             }
+            w.u64(*epoch);
+            let count: u32 = devices
+                .len()
+                .try_into()
+                .map_err(|_| invalid("too many devices"))?;
+            w.u32(count);
+            for device in devices {
+                w.bytes(device);
+            }
+            w.blob(account_signature)?;
         }
         Message::ResolveKey { key } => {
             w.u8(tag::RESOLVE_KEY);
@@ -131,6 +144,52 @@ pub fn encode_body(msg: &Message) -> std::io::Result<Vec<u8>> {
             w.str(id)?;
         }
         Message::Sync => w.u8(tag::SYNC),
+        Message::Prove { public_key } => {
+            w.u8(tag::PROVE);
+            w.bytes(public_key);
+        }
+        Message::ProveFinish {
+            box_nonce,
+            ciphertext,
+        } => {
+            w.u8(tag::PROVE_FINISH);
+            w.bytes(box_nonce);
+            w.blob(ciphertext)?;
+        }
+        Message::ProveOk => w.u8(tag::PROVE_OK),
+        Message::Publish {
+            epoch,
+            signing_key,
+            devices,
+            signature,
+        } => {
+            w.u8(tag::PUBLISH);
+            w.u64(*epoch);
+            w.bytes(signing_key);
+            let count: u32 = devices
+                .len()
+                .try_into()
+                .map_err(|_| invalid("too many devices"))?;
+            w.u32(count);
+            for device in devices {
+                w.bytes(device);
+            }
+            w.bytes(signature);
+        }
+        Message::PublishOk => w.u8(tag::PUBLISH_OK),
+        Message::PublishError { reason } => {
+            w.u8(tag::PUBLISH_ERROR);
+            w.str(reason)?;
+        }
+        Message::Attach { username } => {
+            w.u8(tag::ATTACH);
+            w.str(username)?;
+        }
+        Message::AttachOk => w.u8(tag::ATTACH_OK),
+        Message::AttachError { reason } => {
+            w.u8(tag::ATTACH_ERROR);
+            w.str(reason)?;
+        }
         Message::Rotate {
             public_key,
             signing_key,
@@ -201,11 +260,24 @@ pub fn decode_body(body: &[u8]) -> std::io::Result<Message> {
             } else {
                 None
             };
+            let epoch = r.u64()?;
+            let count = r.u32()? as usize;
+            if count > r.remaining() / 32 {
+                return Err(invalid("device list longer than the frame"));
+            }
+            let mut devices = Vec::with_capacity(count);
+            for _ in 0..count {
+                devices.push(r.arr()?);
+            }
+            let account_signature = r.blob()?;
             Message::LookupResult {
                 username,
                 public_key,
                 signing_key,
                 rotation,
+                devices,
+                epoch,
+                account_signature,
             }
         }
         tag::RESOLVE_KEY => Message::ResolveKey { key: r.arr()? },
@@ -240,6 +312,37 @@ pub fn decode_body(body: &[u8]) -> std::io::Result<Message> {
         },
         tag::ACK => Message::Ack { id: r.str()? },
         tag::SYNC => Message::Sync,
+        tag::PROVE => Message::Prove {
+            public_key: r.arr()?,
+        },
+        tag::PROVE_FINISH => Message::ProveFinish {
+            box_nonce: r.arr()?,
+            ciphertext: r.blob()?,
+        },
+        tag::PROVE_OK => Message::ProveOk,
+        tag::PUBLISH => {
+            let epoch = r.u64()?;
+            let signing_key = r.arr()?;
+            let count = r.u32()? as usize;
+            if count > r.remaining() / 32 {
+                return Err(invalid("device list longer than the frame"));
+            }
+            let mut devices = Vec::with_capacity(count);
+            for _ in 0..count {
+                devices.push(r.arr()?);
+            }
+            Message::Publish {
+                epoch,
+                signing_key,
+                devices,
+                signature: r.arr()?,
+            }
+        }
+        tag::PUBLISH_OK => Message::PublishOk,
+        tag::PUBLISH_ERROR => Message::PublishError { reason: r.str()? },
+        tag::ATTACH => Message::Attach { username: r.str()? },
+        tag::ATTACH_OK => Message::AttachOk,
+        tag::ATTACH_ERROR => Message::AttachError { reason: r.str()? },
         tag::ROTATE => Message::Rotate {
             public_key: r.arr()?,
             signing_key: r.arr()?,
@@ -458,6 +561,9 @@ mod tests {
                 public_key: None,
                 signing_key: None,
                 rotation: None,
+                devices: vec![],
+                epoch: 0,
+                account_signature: vec![],
             },
             Message::LookupResult {
                 username: "bob".into(),
@@ -468,6 +574,32 @@ mod tests {
                     previous_signing_key: [2u8; 32],
                     signature: [3u8; 64],
                 }),
+                devices: vec![key],
+                epoch: 1,
+                account_signature: vec![9, 9],
+            },
+            Message::Prove { public_key: key },
+            Message::ProveFinish {
+                box_nonce: [4u8; 24],
+                ciphertext: vec![1],
+            },
+            Message::ProveOk,
+            Message::Publish {
+                epoch: 2,
+                signing_key: [5u8; 32],
+                devices: vec![key],
+                signature: [6u8; 64],
+            },
+            Message::PublishOk,
+            Message::PublishError {
+                reason: "stale".into(),
+            },
+            Message::Attach {
+                username: "alice".into(),
+            },
+            Message::AttachOk,
+            Message::AttachError {
+                reason: "not on the account".into(),
             },
             Message::ResolveKey { key },
             Message::ResolveKeyResult { username: None },

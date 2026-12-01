@@ -23,14 +23,14 @@ pub fn key_hex(key: &[u8; 32]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn parse_key(hex_key: &str) -> Result<[u8; 32]> {
+pub fn parse_key(hex_key: &str) -> Result<[u8; 32]> {
     if hex_key.len() != 64 {
         anyhow::bail!("bad key in pin store");
     }
     let mut out = [0u8; 32];
     for i in 0..32 {
-        out[i] = u8::from_str_radix(&hex_key[i * 2..i * 2 + 2], 16)
-            .context("bad key in pin store")?;
+        out[i] =
+            u8::from_str_radix(&hex_key[i * 2..i * 2 + 2], 16).context("bad key in pin store")?;
     }
     Ok(out)
 }
@@ -93,6 +93,11 @@ impl Store {
                 username TEXT PRIMARY KEY,
                 public_key TEXT NOT NULL,
                 signing_key TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pin_devices (
+                username TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                PRIMARY KEY (username, public_key)
             );",
         )
         .context("create tables")?;
@@ -174,21 +179,75 @@ impl Store {
             return Ok(None);
         };
         let (public_hex, signing_hex) = row.context("read pin")?;
-        Ok(Some((
-            parse_key(&public_hex)?,
-            parse_key(&signing_hex)?,
-        )))
+        Ok(Some((parse_key(&public_hex)?, parse_key(&signing_hex)?)))
     }
 
-    /// Remember the keys confirmed for a username.
-    pub fn set_pin(&self, username: &str, public_key: &[u8; 32], signing_key: &[u8; 32]) -> Result<()> {
+    /// Mailbox keys already confirmed for a username.
+    pub fn pinned_devices(&self, username: &str) -> Result<Vec<[u8; 32]>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT public_key FROM pin_devices WHERE username = ?1")
+            .context("prepare device pin query")?;
+        let rows = stmt.query_map(rusqlite::params![username], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(parse_key(&row.context("read device pin")?)?);
+        }
+        if out.is_empty() {
+            if let Some((public, _)) = self.pin_locked(&conn, username)? {
+                out.push(public);
+            }
+        }
+        Ok(out)
+    }
+
+    fn pin_locked(
+        &self,
+        conn: &rusqlite::Connection,
+        username: &str,
+    ) -> Result<Option<([u8; 32], [u8; 32])>> {
+        let mut stmt = conn
+            .prepare("SELECT public_key, signing_key FROM pins WHERE username = ?1")
+            .context("prepare pin query")?;
+        let mut rows = stmt.query_map(rusqlite::params![username], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        let (public_hex, signing_hex) = row.context("read pin")?;
+        Ok(Some((parse_key(&public_hex)?, parse_key(&signing_hex)?)))
+    }
+
+    /// Remember the signing key and every confirmed mailbox key.
+    pub fn set_pin(
+        &self,
+        username: &str,
+        devices: &[[u8; 32]],
+        signing_key: &[u8; 32],
+    ) -> Result<()> {
+        let Some(first) = devices.first() else {
+            anyhow::bail!("cannot pin an empty device list");
+        };
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO pins (username, public_key, signing_key) VALUES (?1, ?2, ?3)
              ON CONFLICT(username) DO UPDATE SET public_key = excluded.public_key, signing_key = excluded.signing_key",
-            rusqlite::params![username, key_hex(public_key), key_hex(signing_key)],
+            rusqlite::params![username, key_hex(first), key_hex(signing_key)],
         )
         .context("save pin")?;
+        conn.execute(
+            "DELETE FROM pin_devices WHERE username = ?1",
+            rusqlite::params![username],
+        )
+        .context("clear device pins")?;
+        for device in devices {
+            conn.execute(
+                "INSERT INTO pin_devices (username, public_key) VALUES (?1, ?2)",
+                rusqlite::params![username, key_hex(device)],
+            )
+            .context("save device pin")?;
+        }
         Ok(())
     }
 
@@ -205,8 +264,11 @@ impl Store {
             rusqlite::params![new_hex, old_hex],
         )
         .context("rebind recipient key")?;
-        conn.execute("DELETE FROM contacts WHERE key = ?1", rusqlite::params![old_hex])
-            .context("drop old contact")?;
+        conn.execute(
+            "DELETE FROM contacts WHERE key = ?1",
+            rusqlite::params![old_hex],
+        )
+        .context("drop old contact")?;
         conn.execute(
             "INSERT INTO contacts (key, username) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET username = excluded.username",
@@ -246,7 +308,12 @@ impl Store {
     }
 
     /// List messages in a conversation with `partner_key`, oldest first.
-    pub fn history(&self, me_key: &str, partner_key: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+    pub fn history(
+        &self,
+        me_key: &str,
+        partner_key: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
@@ -259,16 +326,19 @@ impl Store {
             .context("prepare history query")?;
         let key = self.storage_key.clone();
         let rows = stmt
-            .query_map(rusqlite::params![me_key, partner_key, limit as i64], |row| {
-                let stored: String = row.get(3)?;
-                Ok(StoredMessage {
-                    from: row.get(1)?,
-                    to: row.get(2)?,
-                    body: open_body(&stored, &key),
-                    created_at: row.get(4)?,
-                    outgoing: row.get::<_, i64>(5)? != 0,
-                })
-            })
+            .query_map(
+                rusqlite::params![me_key, partner_key, limit as i64],
+                |row| {
+                    let stored: String = row.get(3)?;
+                    Ok(StoredMessage {
+                        from: row.get(1)?,
+                        to: row.get(2)?,
+                        body: open_body(&stored, &key),
+                        created_at: row.get(4)?,
+                        outgoing: row.get::<_, i64>(5)? != 0,
+                    })
+                },
+            )
             .context("query history")?;
         let mut out = Vec::new();
         for r in rows {
@@ -316,12 +386,14 @@ impl Store {
             } else {
                 (m.from.clone(), m.body.clone())
             };
-            let conv = by_partner.entry(partner.clone()).or_insert_with(|| Conversation {
-                partner_key: String::new(),
-                last_body: String::new(),
-                last_at: 0,
-                count: 0,
-            });
+            let conv = by_partner
+                .entry(partner.clone())
+                .or_insert_with(|| Conversation {
+                    partner_key: String::new(),
+                    last_body: String::new(),
+                    last_at: 0,
+                    count: 0,
+                });
             conv.partner_key = partner;
             conv.last_body = body;
             conv.last_at = m.created_at;
@@ -354,7 +426,9 @@ fn seal_legacy_bodies(conn: &Connection, key: &[u8; 32]) -> Result<()> {
         .prepare("SELECT id, body FROM messages")
         .context("prepare legacy message scan")?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .context("scan legacy messages")?;
     let mut pending = Vec::new();
     for row in rows {

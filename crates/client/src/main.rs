@@ -1,4 +1,4 @@
-//! Signet Chat, the first application built on the Signet protocol.
+//! Signet Chat, the reference application for the Signet protocol.
 //!
 //! Responsibilities:
 //! - Manage local users (identity keypairs) via a config registry.
@@ -22,11 +22,14 @@ use signet_common::keys;
 use signet_common::paths::expand_tilde;
 
 use crate::config::{default_user_rel, Config};
-use crate::db::{key_hex, Store};
+use crate::db::{key_hex, parse_key, Store};
 
-/// Signet Chat, the first application built on the Signet protocol.
+/// Signet Chat, the reference application for the Signet protocol.
 #[derive(Parser, Debug)]
-#[command(name = "signet-chat", about = "Signet Chat, a client for the Signet protocol")]
+#[command(
+    name = "signet-chat",
+    about = "Signet Chat, a client for the Signet protocol"
+)]
 struct Args {
     /// The user to act as (resolves to their configured data directory).
     #[arg(long)]
@@ -132,11 +135,19 @@ enum Command {
     /// Replace your mailbox key and signing key. Contacts must confirm the new fingerprint.
     Rotate,
     /// Look up another user's public key on the server.
-    Lookup {
-        username: String,
-    },
+    Lookup { username: String },
     /// Start the interactive chat session.
     Chat,
+    /// Show the signed device list for a username.
+    Devices { username: String },
+    /// Prove this phone's mailbox key so a device that holds the account signing secret can add it.
+    DeviceProve,
+    /// Add a proved mailbox key. This device's signing key must match the account.
+    DeviceAdd { key: String },
+    /// Seal the account signing secret to a device that should also be able to change the account.
+    DeviceGrant { key: String },
+    /// Remove a mailbox key from this account.
+    DeviceRemove { key: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -172,9 +183,7 @@ enum UserAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
     let args = Args::parse();
@@ -193,6 +202,11 @@ async fn main() -> Result<()> {
         Command::Rotate => rotate_keys(&args).await?,
         Command::Lookup { ref username } => lookup(&args, username).await?,
         Command::Chat => chat(&args).await?,
+        Command::Devices { ref username } => devices(&args, username).await?,
+        Command::DeviceProve => device_prove(&args).await?,
+        Command::DeviceAdd { ref key } => device_add(&args, key).await?,
+        Command::DeviceGrant { ref key } => device_grant(&args, key).await?,
+        Command::DeviceRemove { ref key } => device_remove(&args, key).await?,
     }
     Ok(())
 }
@@ -234,8 +248,7 @@ fn user_create(username: &str) -> Result<()> {
 
     let rel = default_user_rel(username);
     let dir = Config::client_dir().join(&rel);
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("failed to create {}", dir.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
     let identity = identity_path(&dir);
     if identity.exists() {
         anyhow::bail!("identity file already exists at {}", identity.display());
@@ -255,7 +268,7 @@ fn user_create(username: &str) -> Result<()> {
     cfg.save()?;
 
     println!(
-        "Created user '{username}'.\nData: {}\nPublic key fingerprint: {}\nKeep your passphrase safe.",
+        "Created user '{username}'.\nData: {}\nPublic key fingerprint: {}\nKeep your passphrase safe.\n\nThis phone holds the account signing secret. If this is the only copy, losing the phone and this file means no new device can be added and the account cannot be rotated. Keep a backup of identity.json and the passphrase.",
         dir.display(),
         id.fingerprint()
     );
@@ -288,14 +301,12 @@ fn user_path(username: &str, new_path: Option<PathBuf>) -> Result<()> {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("failed to create {}", parent.display()))?;
             }
-            std::fs::rename(&current, &new)
-                .with_context(|| format!("failed to move {} to {}", current.display(), new.display()))?;
+            std::fs::rename(&current, &new).with_context(|| {
+                format!("failed to move {} to {}", current.display(), new.display())
+            })?;
             // Store the new path relative to the client dir.
             let client = Config::client_dir();
-            let rel = new
-                .strip_prefix(&client)
-                .unwrap_or(&new)
-                .to_path_buf();
+            let rel = new.strip_prefix(&client).unwrap_or(&new).to_path_buf();
             cfg.set_user_dir(username, rel);
             cfg.save()?;
             println!("Moved '{username}' data to {}", new.display());
@@ -319,8 +330,7 @@ fn user_clean(username: &str) -> Result<()> {
         return Ok(());
     }
 
-    std::fs::remove_dir_all(&dir)
-        .with_context(|| format!("failed to remove {}", dir.display()))?;
+    std::fs::remove_dir_all(&dir).with_context(|| format!("failed to remove {}", dir.display()))?;
     cfg.remove_user(username);
     cfg.save()?;
     println!("Cleaned data for '{username}'.");
@@ -395,6 +405,8 @@ async fn rotate_keys(args: &Args) -> Result<()> {
     let identity = identity_path(&dir);
     let pass = prompt_passphrase("Passphrase: ")?;
     let mut id = keys::load(&identity, &pass).context("failed to load identity")?;
+    let found = lookup_account(args, &id.username).await?;
+    ensure_account_signer(&id, &found)?;
     let old_box = id.fingerprint();
     let old_sign = id.signing_fingerprint();
     net::rotate_account(&relay_of(args), &mut id).await?;
@@ -403,7 +415,7 @@ async fn rotate_keys(args: &Args) -> Result<()> {
     println!("  was signing {old_sign}");
     println!("  now mailbox {}", id.fingerprint());
     println!("  now signing {}", id.signing_fingerprint());
-    println!("Contacts must confirm the new signing fingerprint before they encrypt to you.");
+    println!("Other clients must confirm the new signing fingerprint before they seal to you.");
     Ok(())
 }
 
@@ -489,12 +501,13 @@ async fn chat(args: &Args) -> Result<()> {
                     let name = cmd.split_whitespace().nth(1);
                     let msgs = match name {
                         Some(partner) => {
-                            let Some(pk) = confirmed_key(&relay, &store, partner).await? else {
+                            let Some(keys) = confirmed_devices(&relay, &store, partner).await?
+                            else {
                                 continue;
                             };
                             store.history(
                                 &key_hex(&id.public_key.to_bytes()),
-                                &key_hex(&pk),
+                                &key_hex(&keys[0]),
                                 100,
                             )?
                         }
@@ -548,13 +561,13 @@ async fn chat(args: &Args) -> Result<()> {
             }
         };
 
-        let Some(recipient_key) = confirmed_key(&relay, &store, &recipient).await? else {
+        let Some(recipient_keys) = confirmed_devices(&relay, &store, &recipient).await? else {
             continue;
         };
         let _ = tx
             .send(net::ClientMsg::Send {
                 recipient,
-                recipient_key,
+                recipient_keys,
                 body,
             })
             .await;
@@ -564,62 +577,297 @@ async fn chat(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Resolve a username to the pinned mailbox key, stopping on a change.
-async fn confirmed_key(relay: &net::Relay, store: &Store, username: &str) -> Result<Option<[u8; 32]>> {
+/// Resolve a username to the pinned device keys, stopping on an unconfirmed change.
+async fn confirmed_devices(
+    relay: &net::Relay,
+    store: &Store,
+    username: &str,
+) -> Result<Option<Vec<[u8; 32]>>> {
     let Some(found) = net::lookup(relay, username).await? else {
         println!("{username}: not found");
         return Ok(None);
     };
-    let mailbox = signet_common::crypto::fingerprint_bytes(&found.public_key);
+    let doc = signet_common::account::AccountDoc {
+        epoch: found.epoch,
+        signing_key: found.signing_key,
+        devices: found.devices.clone(),
+    };
+    let signature: Option<[u8; 64]> = found.account_signature.as_slice().try_into().ok();
+    let account_signed_by = |signer: &[u8; 32]| {
+        signature.is_some_and(|sig| signet_common::account::verify(signer, &sig, &doc))
+    };
     let signing = signet_common::crypto::fingerprint_bytes(&found.signing_key);
     match store.pin(username)? {
         None => {
-            store.set_pin(username, &found.public_key, &found.signing_key)?;
+            store.set_pin(username, &found.devices, &found.signing_key)?;
             println!("Pinned {username}.");
-            println!("  mailbox {mailbox}");
             println!("  signing {signing}");
-            Ok(Some(found.public_key))
+            for device in &found.devices {
+                println!(
+                    "  device {}",
+                    signet_common::crypto::fingerprint_bytes(device)
+                );
+            }
+            Ok(Some(found.devices))
         }
-        Some((public, pinned_signing))
-            if public == found.public_key && pinned_signing == found.signing_key =>
-        {
-            Ok(Some(found.public_key))
-        }
-        Some((public, pinned_signing)) => {
-            let signed = found.rotation.as_ref().is_some_and(|rot| {
-                rot.previous_public_key == public
-                    && rot.previous_signing_key == pinned_signing
-                    && signet_common::rotate::verify(
-                        &pinned_signing,
-                        &rot.signature,
+        Some((pinned_mailbox, pinned_signing)) => {
+            if pinned_signing != found.signing_key {
+                if account_signed_by(&pinned_signing) {
+                    println!("{username} changed account signing key.");
+                    println!("  signing {signing}");
+                    if !prompt_confirm("Accept it after comparing that fingerprint out of band?")? {
+                        println!("not accepted");
+                        return Ok(None);
+                    }
+                } else if rotation_signed(&found, username, pinned_mailbox, pinned_signing) {
+                    let mailbox = signet_common::crypto::fingerprint_bytes(&found.public_key);
+                    println!("{username} signed a key rotation.");
+                    println!("  mailbox {mailbox}");
+                    println!("  signing {signing}");
+                    if !prompt_confirm("Accept it after comparing those fingerprints out of band?")?
+                    {
+                        println!("not accepted");
+                        return Ok(None);
+                    }
+                    store.rebind_partner(
+                        &key_hex(&pinned_mailbox),
+                        &key_hex(&found.public_key),
                         username,
-                        &public,
-                        &found.public_key,
-                        &found.signing_key,
-                    )
-            });
-            if signed {
-                println!("{username} signed a key rotation.");
-                println!("  mailbox {mailbox}");
-                println!("  signing {signing}");
-                if !prompt_confirm("Accept it after comparing those fingerprints out of band?")? {
-                    println!("not accepted");
+                    )?;
+                    store.set_pin(username, &found.devices, &found.signing_key)?;
+                    return Ok(Some(found.devices));
+                } else {
+                    println!(
+                        "{username}'s signing key changed and the pinned key did not sign it."
+                    );
                     return Ok(None);
                 }
-            } else {
-                println!("{username}'s keys changed and the pinned signing key did not sign the change.");
-                println!("  mailbox {mailbox}");
-                println!("  signing {signing}");
-                if !prompt_confirm("Treat this as a different identity?")? {
-                    println!("not accepted");
-                    return Ok(None);
+            } else if !found.account_signature.is_empty() && !account_signed_by(&found.signing_key)
+            {
+                println!("{username}'s device list signature did not verify.");
+                return Ok(None);
+            }
+            let known = store.pinned_devices(username)?;
+            let mut accepted = known.clone();
+            for device in &found.devices {
+                if accepted.contains(device) {
+                    continue;
+                }
+                println!(
+                    "{username} added a device: {}",
+                    signet_common::crypto::fingerprint_bytes(device)
+                );
+                if !prompt_confirm("Seal messages to this device after comparing the fingerprint?")?
+                {
+                    println!("skipping that device");
+                    continue;
+                }
+                accepted.push(*device);
+            }
+            accepted.retain(|d| found.devices.contains(d));
+            if accepted.is_empty() {
+                println!("no confirmed devices for {username}");
+                return Ok(None);
+            }
+            if !accepted.contains(&pinned_mailbox) {
+                if let Some(new_key) = accepted.first() {
+                    store.rebind_partner(&key_hex(&pinned_mailbox), &key_hex(new_key), username)?;
                 }
             }
-            store.rebind_partner(&key_hex(&public), &key_hex(&found.public_key), username)?;
-            store.set_pin(username, &found.public_key, &found.signing_key)?;
-            Ok(Some(found.public_key))
+            store.set_pin(username, &accepted, &found.signing_key)?;
+            Ok(Some(accepted))
         }
     }
+}
+
+fn rotation_signed(
+    found: &net::FoundUser,
+    username: &str,
+    pinned_mailbox: [u8; 32],
+    pinned_signing: [u8; 32],
+) -> bool {
+    found.rotation.as_ref().is_some_and(|rot| {
+        rot.previous_public_key == pinned_mailbox
+            && rot.previous_signing_key == pinned_signing
+            && signet_common::rotate::verify(
+                &pinned_signing,
+                &rot.signature,
+                username,
+                &pinned_mailbox,
+                &found.public_key,
+                &found.signing_key,
+            )
+    })
+}
+
+const MAIN_DEVICE_WARNING: &str = "\
+This phone holds the account signing secret. Losing every copy of it \
+means no new device can be added and the account cannot be rotated. \
+The relay cannot replace it. Keep a backup of identity.json and the passphrase.";
+
+async fn load_id(args: &Args) -> Result<signet_common::keys::Identity> {
+    let dir = resolve_data_dir(args)?;
+    let pass = prompt_passphrase("Passphrase: ")?;
+    signet_common::keys::load(&identity_path(&dir), &pass).context("failed to load identity")
+}
+
+async fn devices(args: &Args, username: &str) -> Result<()> {
+    let found = net::lookup(&relay_of(args), username)
+        .await?
+        .with_context(|| format!("{username} is not registered"))?;
+    println!("{username} epoch {}", found.epoch);
+    println!(
+        "  signing {}",
+        signet_common::crypto::fingerprint_bytes(&found.signing_key)
+    );
+    for device in &found.devices {
+        println!(
+            "  device {} {}",
+            signet_common::crypto::fingerprint_bytes(device),
+            key_hex(device)
+        );
+    }
+    if let Some((name, local)) = read_local_signing(args) {
+        if name == username {
+            if local == found.signing_key {
+                println!("  this device holds the account signing secret");
+            } else {
+                println!("  this device's signing key does not match the account");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The account directory entry, or an error when the username is absent.
+async fn lookup_account(args: &Args, username: &str) -> Result<net::FoundUser> {
+    net::lookup(&relay_of(args), username)
+        .await?
+        .with_context(|| format!("{username} is not registered"))
+}
+
+/// This device may change the account only when its signing public key is the one published.
+fn ensure_account_signer(id: &signet_common::keys::Identity, found: &net::FoundUser) -> Result<()> {
+    if id.signing_public == found.signing_key {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "this device's signing key does not match the account. It can send and receive. \
+A device that holds the account signing secret can change the account, or seal that secret here with device-grant."
+    )
+}
+
+/// Public signing key from identity.json. The secret stays wrapped.
+fn read_local_signing(args: &Args) -> Option<(String, [u8; 32])> {
+    let dir = if let Some(d) = &args.data_dir {
+        expand_tilde(d)
+    } else if let Some(u) = &args.user {
+        Config::load().ok()?.user_dir(u)?
+    } else {
+        let cfg = Config::load().ok()?;
+        let name = cfg.active_user()?.to_string();
+        cfg.user_dir(&name)?
+    };
+    let bytes = std::fs::read(identity_path(&dir)).ok()?;
+    let file: keys::KeyFile = serde_json::from_slice(&bytes).ok()?;
+    Some((file.username, file.signing_key))
+}
+
+async fn device_prove(args: &Args) -> Result<()> {
+    println!(
+        "This phone will be able to receive mail. It cannot change the account \
+unless a device that holds the account signing secret sends it."
+    );
+    let id = load_id(args).await?;
+    net::prove_device(&relay_of(args), &id).await?;
+    println!("Proved mailbox key.");
+    println!("  fingerprint {}", id.fingerprint());
+    println!("  key {}", key_hex(&id.public_key.to_bytes()));
+    println!("On a device that holds the account signing secret, run device-add with that key.");
+    println!("This phone uses the same username. Chat attaches after that list is published.");
+    Ok(())
+}
+
+async fn device_add(args: &Args, key: &str) -> Result<()> {
+    let id = load_id(args).await?;
+    let found = lookup_account(args, &id.username).await?;
+    ensure_account_signer(&id, &found)?;
+    if !prompt_confirm("Add this mailbox key to the account?")? {
+        println!("not added");
+        return Ok(());
+    }
+    let device = parse_key(key)?;
+    let mut devices = found.devices;
+    if !devices.contains(&device) {
+        devices.push(device);
+    }
+    net::publish_account(
+        &relay_of(args),
+        &id,
+        found.epoch + 1,
+        id.signing_public,
+        devices,
+    )
+    .await?;
+    println!(
+        "Device list published. Other clients must confirm the new fingerprint before they seal to it."
+    );
+    Ok(())
+}
+
+async fn device_grant(args: &Args, key: &str) -> Result<()> {
+    let id = load_id(args).await?;
+    let found = lookup_account(args, &id.username).await?;
+    ensure_account_signer(&id, &found)?;
+    println!(
+        "The other device will hold the account signing secret. It will be able to add and remove devices. \
+Do not wipe this device until that device has stored the secret."
+    );
+    println!("{MAIN_DEVICE_WARNING}");
+    if !prompt_confirm("Seal the account signing secret to that device?")? {
+        println!("not sent");
+        return Ok(());
+    }
+    let device = parse_key(key)?;
+    net::send_grant(&relay_of(args), &id, device).await?;
+    println!("Grant queued. Open Signet Chat on the other phone to receive it.");
+    Ok(())
+}
+
+async fn device_remove(args: &Args, key: &str) -> Result<()> {
+    let id = load_id(args).await?;
+    let device = parse_key(key)?;
+    let found = lookup_account(args, &id.username).await?;
+    ensure_account_signer(&id, &found)?;
+    if device == id.public_key.to_bytes() {
+        println!(
+            "This removes this device from the account. It will stop receiving. \
+If this is the only copy of the signing secret, the account cannot be changed."
+        );
+        println!("{MAIN_DEVICE_WARNING}");
+    }
+    if !prompt_confirm("Remove this device?")? {
+        println!("not removed");
+        return Ok(());
+    }
+    let devices: Vec<[u8; 32]> = found.devices.into_iter().filter(|d| *d != device).collect();
+    if devices.is_empty() {
+        anyhow::bail!("refusing to publish an empty device list");
+    }
+    net::publish_account(
+        &relay_of(args),
+        &id,
+        found.epoch + 1,
+        id.signing_public,
+        devices,
+    )
+    .await?;
+    if device == id.public_key.to_bytes() {
+        println!("This phone is no longer on the account. If another phone received the signing secret, that phone is now the one that can change the account.");
+    } else {
+        println!("Device removed. Its queued mail was dropped.");
+    }
+    Ok(())
 }
 
 fn print_help() {

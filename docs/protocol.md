@@ -1,6 +1,6 @@
 # Signet
 
-**Version 0.** This document is normative for the bytes a Signet client and a Signet relay exchange. Signet Chat is the first application. The code that implements the wire format is the `signet-protocol` crate (`crates/protocol`). The site pages are [`index.html`](index.html), [`introduction.html`](introduction.html), and [`spec.html`](spec.html). This file is the same specification as the site page.
+**Version 0.** This document is normative for the bytes a Signet client and a Signet relay exchange. Signet Chat is the reference application. The code that implements the wire format is the `signet-protocol` crate (`crates/protocol`). The site pages are [`index.html`](index.html), [`introduction.html`](introduction.html), [`devices.html`](devices.html), [`security.html`](security.html), and [`spec.html`](spec.html). This file is the same specification as the site page.
 
 The words **must**, **must not**, and **may** apply to implementations that claim conformance with version 0.
 
@@ -12,14 +12,16 @@ This specification covers three layers:
 2. The length-prefixed frame.
 3. The binary messages inside a frame, including the sealed envelope those messages carry.
 
-It does not cover how a client stores history on its own disk. A client may keep plaintext, or seal it under a local key. Peers never see that choice. It does not cover accounts across multiple devices, or forward secrecy. TLS is a wrapper around the TCP connection, specified only as that wrapper in [section 3](#3-transport).
+It does not cover how a client stores history on its own disk. A client may keep plaintext, or seal it under a local key. Peers never see that choice. It does not cover copying old history onto a new device. What the seal opens is in [section 9](#9-sealed-payload). Why version 0 keeps long-term mailbox keys is in the [security notes](security.html). TLS is a wrapper around the TCP connection, specified only as that wrapper in [section 3](#3-transport).
 
 ## 2. Identities
 
-An account is a username plus two public keys:
+An account is a username, one Ed25519 signing key, and one or more X25519 mailbox keys:
 
-- a 32-byte X25519 mailbox key, used for routing and for sealing
-- a 32-byte Ed25519 signing key, used only to sign a replacement of both keys
+- each device has its own 32-byte mailbox key, used for routing and for sealing
+- the 32-byte signing key authorizes the device list and a replacement of the signing key
+
+The first device to register is epoch 1: that one mailbox key, and an empty account signature. A later device list is epoch plus one, signed by the signing key that was current before the change. The relay stores one queue per mailbox key.
 
 A username is a display alias stored by the relay. It is a UTF-8 string compared exactly, with no case folding and no Unicode normalization. The relay does not restrict which strings are legal.
 
@@ -103,6 +105,15 @@ The first byte of every body is the message tag:
 | 21 | `rotate_error` |
 | 22 | `register_challenge` |
 | 23 | `register_finish` |
+| 24 | `prove` |
+| 25 | `prove_finish` |
+| 26 | `prove_ok` |
+| 27 | `publish` |
+| 28 | `publish_ok` |
+| 29 | `publish_error` |
+| 30 | `attach` |
+| 31 | `attach_ok` |
+| 32 | `attach_error` |
 
 An unknown tag is an error and closes the connection. Fields follow the tag in the order given for that message. A field is not tagged again.
 
@@ -137,6 +148,15 @@ Directions below are client to server (C→S) or server to client (S→C).
 | 19 `rotate` | C→S | Replace this connection's mailbox and signing keys. |
 | 20 `rotate_ok` | S→C | The directory and queue now use the new keys. |
 | 21 `rotate_error` | S→C | The rotation was rejected. |
+| 24 `prove` | C→S | Ask to prove a mailbox key that is not yet a username. |
+| 25 `prove_finish` | C→S | Open the challenge for that mailbox key. |
+| 26 `prove_ok` | S→C | The proof is fresh for ten minutes. |
+| 27 `publish` | C→S | Replace the signed device list. |
+| 28 `publish_ok` | S→C | The device list is stored. |
+| 29 `publish_error` | S→C | The device list was rejected. |
+| 30 `attach` | C→S | Attach this connection to a mailbox key already on the account. |
+| 31 `attach_ok` | S→C | This connection now receives that device's queue. |
+| 32 `attach_error` | S→C | The key was not proved here, or it is not on the account. |
 
 ### 6.1 `hello`, `hello_ok`, `hello_error`
 
@@ -181,20 +201,22 @@ On failure the relay replies `register_error` and attaches nothing. A failed pro
 
 A second `register` on the same connection replaces the pending challenge.
 
-`register` is not required for `lookup`, `resolve_key`, or `list_users`. It is required before `send`, `ack`, `sync`, or `rotate` will do anything. Those four, received before a successful registration on this connection, are ignored. The server sends no reply.
+`register` is not required for `lookup`, `resolve_key`, or `list_users`. `send`, `ack`, `sync`, `rotate`, and `publish` do nothing useful until this connection is attached, either by `register_ok` or by `attach_ok`. `send`, `ack`, and `sync` received before that are ignored. The server sends no reply. `publish` and `rotate` from an unattached connection are rejected.
 
 ### 6.3 Directory queries
 
 ```
 lookup:              tag=7   string username
-lookup_result:       tag=8   string username  flag [bytes32 key]  flag [bytes32 signing_key]  flag [bytes32 previous_key, bytes32 previous_signing, bytes64 signature]
+lookup_result:       tag=8   string username  flag [bytes32 key]  flag [bytes32 signing_key]  flag [bytes32 previous_key, bytes32 previous_signing, bytes64 signature]  u64 epoch  u32 count  bytes32 device × count  blob account_signature
 resolve_key:         tag=9   bytes32 key
 resolve_key_result:  tag=10  flag  [string username if flag is 1]
 list_users:          tag=11
 user_list:           tag=12  u32 count  string username × count
 ```
 
-`lookup` of an unknown username returns three flags of `0`. `lookup` of a known username returns the mailbox key and the signing key, each behind a flag of `1`. The third flag is `1` only after a rotation, and then the body continues with the previous mailbox key, the previous signing key, and the 64-byte signature. A signing key of 32 zero bytes means unset. The reference client treats that lookup as not found.
+`lookup` of an unknown username returns three flags of `0`, then epoch `0`, a device count of `0`, and an empty `account_signature`. `lookup` of a known username returns one mailbox key and the signing key, each behind a flag of `1`. That mailbox key is the account's primary key: the first device, unless a later document dropped it. The third flag is `1` only after a `rotate`, and then the body continues with the previous mailbox key, the previous signing key, and the 64-byte signature. After the flags, `epoch` is the account document epoch (at least 1), `count` is the number of device mailbox keys, and `account_signature` is the signature over that document. An empty signature is the registration root. A signing key of 32 zero bytes means unset. The reference client treats that lookup as not found.
+
+`resolve_key` answers for every device mailbox key on the account, not only the primary key.
 
 `resolve_key` of an unknown key returns a flag of `0`. `user_list` is every registered username. The reference server sorts them in byte order of the UTF-8 string.
 
@@ -266,11 +288,46 @@ The relay accepts the rotation only when all of these hold:
 - The new mailbox key differs from the old one, and the new signing key differs from the old one.
 - Neither new key is already bound to a different username.
 
-On success the relay points the username at the new keys, moves any queued envelopes from the old mailbox key to the new one, and attaches this connection to the new mailbox key. Later `ack` and `sync` on this connection name that new key. `rotate_ok` is sent after the move. The envelopes themselves stay sealed to the old mailbox key. The reference client keeps the previous mailbox secret until the next rotation, and it does not ack a deliver it could not store.
+On success the relay points the username at the new keys, sets the device list to that one new mailbox key, drops the queues of every other device, moves any queued envelopes from the old mailbox key to the new one, and attaches this connection to the new mailbox key. The account signature is cleared. Later `ack` and `sync` on this connection name that new key. `rotate_ok` is sent after the move. The envelopes themselves stay sealed to the old mailbox key. The reference client keeps the previous mailbox secret until the next rotation, and it does not ack a deliver it could not store.
 
 On failure the relay sends `rotate_error` and changes nothing. `reason` is human-readable.
 
-A later `lookup` returns the previous keys and this signature when the third flag is `1`. A contact who pinned that previous signing key can verify the statement. Verification does not by itself authorize use of the new keys. The contact compares the new fingerprints out of band. A change that does not verify under the pinned signing key is not a rotation.
+A later `lookup` returns the previous keys and this signature when the third flag is `1`. A contact who pinned that previous signing key can verify the statement. Verification does not by itself authorize use of the new keys. The contact compares the new fingerprints out of band. A change that does not verify under the pinned signing key is not a rotation. The reference client refuses it.
+
+### 6.8 Devices
+
+```
+prove:          tag=24  bytes32 public_key
+prove_finish:   tag=25  bytes24 box_nonce  blob ciphertext
+prove_ok:       tag=26
+publish:        tag=27  u64 epoch  bytes32 signing_key  u32 count  bytes32 device × count  bytes64 signature
+publish_ok:     tag=28
+publish_error:  tag=29  string reason
+attach:         tag=30  string username
+attach_ok:      tag=31
+attach_error:   tag=32  string reason
+```
+
+`prove` asks the relay to check a mailbox key that does not yet have a username. The relay answers with `register_challenge`. `prove_finish` is the same seal as registration: the mailbox secret seals the challenge nonce to `challenge_key`. There is no Ed25519 signature on this proof. On success the relay replies `prove_ok` and remembers the proof for 10 minutes. On failure it replies `publish_error`.
+
+`publish` replaces the device list. The connection must already be attached to a mailbox key that is on the account. The relay accepts only when all of these hold:
+
+- `epoch` is the stored epoch plus one. A stored epoch of 0 is treated as 1.
+- The device list is not empty. The relay sorts it as raw bytes and drops duplicates before checking the signature.
+- `signature` verifies under the signing key stored before this document.
+- The signed bytes are the 17 bytes `signet.account.v0`, one zero byte, the epoch as a `u64`, the signing key in the document, a `u32` count, and each device mailbox key in sorted order.
+- Every mailbox key that was not already on the account has a `prove` newer than 10 minutes, and is not already bound to a different username.
+- A signing key that differs from the stored one is not already bound to a different username.
+
+On success the relay stores the document and replies `publish_ok`. A removed mailbox key loses its queue. The exception is a publisher who removes their own key and adds exactly one new key: that queue moves to the new key, and the connection stays attached to it. If the publisher's key is removed in any other way, that queue is dropped and the connection is no longer attached. `publish_error` changes nothing. `reason` is human-readable.
+
+`attach` binds this connection to a mailbox key proved earlier on the same connection, when that key is already on `username`. `attach_ok` means `send`, `ack`, `sync`, `publish`, and `rotate` now apply to that key. A device that is not the account's original mailbox key connects this way. The reference client tries `register` first, and on the reason `username or key already registered` it proves and attaches.
+
+The relay does not copy one envelope onto every device. A sender who wants every device to receive the text sends one envelope to each confirmed mailbox key.
+
+The account signing secret is what authorizes the next document. The relay cannot replace it. A client must say so when the account is created, again before that secret is copied to another device, and again when a device that holds it is removed. Losing every copy means no further device can be added and the account cannot be rotated.
+
+Signet Chat copies that secret by sealing an ordinary envelope. The plaintext is the 15 bytes `signet.grant.v0`, one zero byte, and the 32-byte Ed25519 seed. The relay treats it as any other envelope. The receiving device stores the seed and can then publish. This copy is an ordinary seal, so a later copy of that mailbox secret opens it when the frame was kept. The operational picture is in [devices.html](devices.html).
 
 ## 7. Delivery
 
@@ -297,6 +354,8 @@ A client **should** send `sync` after every successful `register` on a new conne
 
 The relay **may** drop a queued envelope after a finite time. The reference server drops envelopes 7 days after they were queued, and scans for them about once a minute. It writes the queue to disk beside the username directory by replacing the file, and loads envelopes that are still inside the TTL when it starts again. Acknowledged envelopes are not kept. A directory or queue update and its write are one step, so two acks cannot overwrite each other.
 
+By default that deletion is the end of the relay's memory of the send. Version 0 defines no correspondence log, so a conforming relay keeps none. A later version that adds one records one note per send between two accounts, and only after both current signing keys have signed to allow it. A signing-key change ends that consent. Either account can stop further notes alone. Starting again takes both signatures. Deleting notes already recorded requires both signatures. A note names the two accounts and a time. It includes no separate counter, no sequence number, and no plaintext.
+
 ## 8. What the relay is allowed to do with an envelope
 
 The relay **may** read every field of the envelope. It **must not** be required to understand `ciphertext`. It cannot produce a `deliver` that the recipient will accept as coming from a registered sender unless it can seal to that sender's secret key, which the relay does not have. It can drop, delay, replay, and reorder. Clients recover from replay by the `id` rule and from loss of the TCP connection by `sync`.
@@ -319,11 +378,11 @@ A fresh `nonce` **must** be used for every seal under the same pair of long-term
 
 Opening recomputes `shared` from the recipient's secret and `envelope.from`, then checks the tag. A bad tag **must** cause the client to discard the envelope. The reference client does not `ack` a frame it cannot open, so the relay will offer it again until the TTL. A client that cannot open an envelope and will never be able to **may** `ack` it to stop that retry. The reference client does not.
 
-This seal proves the sender holds the secret for `from`, because the shared secret cannot be computed without it. It does not hide the history from someone who later obtains either long-term secret and a copy of the frame. That is the forward-secrecy limit of version 0. Version 0 does not define ratchets, sessions, or per-message keys.
+This seal proves the sender holds the secret for `from`, because the shared secret cannot be computed without it. The same long-term secrets open a later copy of the frame. Version 0 seals to these mailbox keys. It defines no ratchets, no sessions, and no per-message keys. The [security notes](security.html) explain why the protocol stays with that property.
 
 ## 10. Versioning
 
-`PROTOCOL_VERSION` is `0`. A breaking change to framing, to the body layout, to the delivery rule, or to the seal **must** increment it. A `hello` whose version is not `0` is rejected.
+`PROTOCOL_VERSION` is `0`. A breaking change to framing, to the body layout, to the delivery rule, or to the seal **must** increment it. A `hello` whose version is not `0` is rejected. Version 0 is the first layout: the frames, the seal, the signed device list, and a queue per mailbox key.
 
 ## 11. Limits
 
@@ -334,6 +393,7 @@ This seal proves the sender holds the secret for `from`, because the shared secr
 | Nonce | 24 bytes |
 | Authentication tag | 16 bytes, prepended to `ciphertext` |
 | Protocol version | 0 |
+| Device proof lifetime | 10 minutes |
 
 Ciphertext is raw bytes inside the frame, so a message can use almost the whole mebibyte. The envelope header (id, keys, nonce, lengths) comes out of that budget. One message is one frame. Version 0 has no chunking.
 
@@ -344,5 +404,6 @@ These exist in the reference client and are not part of the relay protocol:
 - The passphrase, Argon2id wrapping, and the local storage key that seals `signet.db`.
 - Whether a client pins keys and asks a person before trusting a change. The reference client does. The relay does not.
 - WebSocket, or any framing besides the length prefix. TLS wraps the TCP connection and does not replace the frame.
-- Multi-device copies of one identity.
+- Copying an existing history onto a newly added device.
+- The frames of a correspondence log. The consent rule is in [section 7](#7-delivery). Version 0 defines no messages for it.
 - Expiry of messages after they have been acknowledged.

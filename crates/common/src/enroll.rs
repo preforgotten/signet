@@ -34,7 +34,8 @@ pub fn statement(
     nonce: &[u8; 32],
     invite: &str,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(DOMAIN.len() + 1 + 32 + 4 + username.len() + 64 + 4 + invite.len());
+    let mut out =
+        Vec::with_capacity(DOMAIN.len() + 1 + 32 + 4 + username.len() + 64 + 4 + invite.len());
     out.extend_from_slice(DOMAIN);
     out.push(0);
     out.extend_from_slice(nonce);
@@ -79,10 +80,7 @@ pub fn verify(
     };
     let sig = Signature::from_bytes(signature);
     verifying
-        .verify(
-            &statement(username, mailbox, signing, nonce, invite),
-            &sig,
-        )
+        .verify(&statement(username, mailbox, signing, nonce, invite), &sig)
         .is_ok()
 }
 
@@ -127,7 +125,14 @@ mod tests {
         let signing_public = signing.verifying_key().to_bytes();
         let mailbox = [9u8; 32];
         let nonce = [1u8; 32];
-        let sig = sign(&signing, "alice", &mailbox, &signing_public, &nonce, "friends");
+        let sig = sign(
+            &signing,
+            "alice",
+            &mailbox,
+            &signing_public,
+            &nonce,
+            "friends",
+        );
         assert!(verify(
             &signing_public,
             &sig,

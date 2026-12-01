@@ -12,7 +12,8 @@
 //! The byte layout is specified in `docs/protocol.md` and implemented in
 //! [`crate::codec`].
 
-/// The current protocol version. Bump on any incompatible wire change.
+/// The current protocol version. Version 0 is the first layout, including
+/// the signed device list. Bump on any incompatible wire change.
 pub const PROTOCOL_VERSION: u32 = 0;
 
 /// First byte of a frame body. The numbers are part of the version 0 layout.
@@ -40,6 +41,15 @@ pub mod tag {
     pub const ROTATE_ERROR: u8 = 21;
     pub const REGISTER_CHALLENGE: u8 = 22;
     pub const REGISTER_FINISH: u8 = 23;
+    pub const PROVE: u8 = 24;
+    pub const PROVE_FINISH: u8 = 25;
+    pub const PROVE_OK: u8 = 26;
+    pub const PUBLISH: u8 = 27;
+    pub const PUBLISH_OK: u8 = 28;
+    pub const PUBLISH_ERROR: u8 = 29;
+    pub const ATTACH: u8 = 30;
+    pub const ATTACH_OK: u8 = 31;
+    pub const ATTACH_ERROR: u8 = 32;
 }
 
 /// A message sent between client and server.
@@ -93,7 +103,44 @@ pub enum Message {
         signing_key: Option<[u8; 32]>,
         /// The latest signed rotation, if this account has rotated.
         rotation: Option<Rotation>,
+        /// Mailbox key of every device. Empty when the username is unknown.
+        devices: Vec<[u8; 32]>,
+        /// Account document epoch. Zero when the username is unknown.
+        epoch: u64,
+        /// Signature over the account document. Empty for a registration root.
+        account_signature: Vec<u8>,
     },
+
+    /// Client → Server: prove possession of a mailbox key, without taking a username.
+    Prove { public_key: [u8; 32] },
+    /// Client → Server: open the challenge for [`Message::Prove`].
+    ProveFinish {
+        box_nonce: [u8; 24],
+        ciphertext: Vec<u8>,
+    },
+    /// Server → Client: the mailbox key may be added to an account for a short time.
+    ProveOk,
+
+    /// Client → Server: replace the signed device list.
+    Publish {
+        epoch: u64,
+        signing_key: [u8; 32],
+        devices: Vec<[u8; 32]>,
+        signature: [u8; 64],
+    },
+    /// Server → Client: the device list is now the published one.
+    PublishOk,
+    /// Server → Client: the device list was rejected.
+    PublishError { reason: String },
+
+    /// Client → Server: attach this connection to a mailbox key already on the account.
+    ///
+    /// The connection must have just completed [`Message::Prove`] for that key.
+    Attach { username: String },
+    /// Server → Client: this connection now receives that device's queue.
+    AttachOk,
+    /// Server → Client: the mailbox key is not on the account, or it was not proved.
+    AttachError { reason: String },
 
     /// Client → Server: resolve a public key to its username (for display).
     ResolveKey { key: [u8; 32] },

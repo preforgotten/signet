@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security — Signet</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<nav class="site">
+  <a class="brand" href="index.html">Signet</a>
+  <a href="introduction.html">Introduction</a>
+  <a href="devices.html">Devices</a>
+  <a href="security.html" aria-current="page">Security</a>
+  <a href="spec.html">Specification</a>
+</nav>
+<div class="page">
+<nav class="toc">
+  <a href="#property">The property</a>
+  <a href="#keys">What each key opens</a>
+  <a href="#forward">Forward secrecy</a>
+  <a href="#compromise">A later copy</a>
+  <a href="#care">What the care is spent on</a>
+  <a href="#log">What the relay remembers</a>
+  <a href="#visible">What stays visible</a>
+</nav>
+<div class="doc">
+<header class="top">
+  <p class="kicker">Security · version 0</p>
+  <h1>The key that opens the message</h1>
+  <p class="lede">Signet cares about security by keeping the claim equal to the key. The bytes of the seal are in the <a href="spec.html#sealed-payload">specification</a>.</p>
+</header>
+<main>
+  <h2 id="property">The property</h2>
+  <p>An envelope sealed to a mailbox key can be opened by the secret half of that key, and by the sender who computed the same shared secret. That is the wire property. The construction is X25519 and ChaCha20-Poly1305, as <code>crypto_box</code>, with an empty associated-data field and a fresh 24-byte nonce for every seal under the same pair of keys.</p>
+  <p>The seal also says who sent it. The recipient opens with the sender's public key, the one the relay stored as <code>from</code>. A relay that writes a different <code>from</code> produces a tag the recipient's open will reject, because the relay does not have the sender's mailbox secret.</p>
+  <p>After the recipient has stored the text, the relay deletes the envelope. The recipient's copy is sealed again, under a storage key that never goes on the wire. The sender's own copy, if they keep one, is sealed under their storage key. The original envelope is not what sits in either database.</p>
+
+  <h2 id="keys">What each key opens</h2>
+  <table>
+    <thead><tr><th>Key</th><th>Opens</th><th>Where it lives</th></tr></thead>
+    <tbody>
+      <tr><td>Mailbox secret</td><td>Envelopes sealed to that mailbox key, when the ciphertext was kept</td><td>The device that owns that mailbox</td></tr>
+      <tr><td>Signing secret</td><td>Nothing. It authorizes the next device list and the next signing key</td><td>Whichever devices have been given it</td></tr>
+      <tr><td>Storage key</td><td>The history that device has already written</td><td>That device, wrapped by the passphrase</td></tr>
+    </tbody>
+  </table>
+  <p>A person who takes the mailbox secret from one device does not thereby open another device's storage, and does not open the history already re-sealed on the sender's machine. A person who takes a device, and can use its storage key, reads the history on that device. Those are different losses, and the protocol keeps them as different keys so they stay different.</p>
+
+  <h2 id="forward">Why the mailbox key stays long-term</h2>
+  <p>Forward secrecy, in the form usually asked for, is a promise that a later theft of the long-term key leaves old ciphertext unreadable. The usual way to make the promise is to seal each message under an extra key, then delete that extra key.</p>
+  <p>Version 0 does not do that. The mailbox key is the key. A later copy of it opens every envelope sealed to it whose ciphertext was kept. Rotation chooses the key for the next envelopes. It does not rewrite envelopes that already exist.</p>
+  <p>That is the more honest shape of the encryption. Public-key encryption to a long-term key means the long-term key decrypts. An extra key that is deleted on a schedule is a second mechanism, with a second secret to store, to sync, and to lose. Signet would have to describe that mechanism as the security, and the description would be doing more work than the mailbox key. The protocol stays with the key it already has, and states the consequence beside the seal.</p>
+  <p>The messages a device has already opened live under its storage key. Deleting a per-message key on the wire would leave that local copy where it is. On the machine that holds the history, the secrecy of the past is the storage key, and the decision to delete. It is the same decision whether or not the wire used an extra key.</p>
+  <p>Several devices make the extra key harder to justify. Signet gives each device its own mailbox key so that adding a phone is adding a recipient, not handing over every secret the account can open. A ratchet shared across those phones would put one changing decryption state back in the middle, and every device would need a copy of it. The <a href="devices.html">device list</a> exists so that state does not have to exist.</p>
+  <p>The relay's part of the story is deletion, not a ratchet. Once the recipient has acknowledged the envelope, the relay's copy is gone. An attacker who only has the relay after that point has no ciphertext to open. An attacker who saved the frame from the path, and later obtains the mailbox secret, can open that frame. Both sentences are the protocol. A claim that the second attacker is stuck would be a claim the bytes do not support.</p>
+
+  <h2 id="compromise">What a later copy reaches</h2>
+  <table>
+    <thead><tr><th>What was kept</th><th>What a later mailbox secret opens</th></tr></thead>
+    <tbody>
+      <tr><td>A saved frame</td><td>That envelope</td></tr>
+      <tr><td>The relay, after the ack</td><td>Nothing of the text. The envelope has been deleted</td></tr>
+      <tr><td>The recipient's database</td><td>Nothing, unless the storage key is taken too. The database is not the original envelope</td></tr>
+      <tr><td>Mail still queued at rotation</td><td>The previous mailbox secret, which the reference client keeps until the next rotation so that waiting mail can still be opened</td></tr>
+      <tr><td>A grant of the signing seed</td><td>The seed. It was an ordinary envelope to that device's mailbox key</td></tr>
+    </tbody>
+  </table>
+  <p>Rotation bounds the future. Envelopes sealed after the new key is published need the new secret. Envelopes sealed before, and kept, need the old one.</p>
+
+  <h2 id="care">What the care is spent on</h2>
+  <ul>
+    <li>The relay cannot produce a <code>deliver</code> the recipient will accept as coming from a registered sender. It does not have the sender's mailbox secret.</li>
+    <li>The account document is signed. A device list or a signing key that does not verify under the key a client already pinned is refused.</li>
+    <li>A new key that does verify still waits for a fingerprint comparison before the reference client seals to it. The comparison happens on a channel other than this relay.</li>
+    <li>The reference client acknowledges an envelope only after the plaintext is stored somewhere it can read again after a restart. The relay keeps the envelope until that ack, or until the envelope expires.</li>
+    <li>By default the relay keeps no durable note of who sent mail to whom. An acknowledged envelope is deleted. A note is a separate choice, described below.</li>
+    <li>TLS can wrap the TCP connection. It hides frame sizes from the path. The frames inside are unchanged, and the relay still sees them.</li>
+  </ul>
+
+  <h2 id="log">What the relay remembers</h2>
+  <p>After an envelope is acknowledged, the default is that the relay's copy of that send is gone. What remains is the directory: usernames, public keys, and the signed device list. Undelivered envelopes stay in the queue until they are acknowledged or they expire. That queue is the mail itself, not a log of mail already delivered.</p>
+  <p>A correspondence note is optional, and it starts only when both accounts sign to allow it. One send between those accounts is one note, even when the text is sealed to several devices. The note names the two accounts and the time. It carries no separate counter, no sequence number, and no plaintext. A list of times can be counted. That count is the list itself.</p>
+  <p>The account signing key is what signs the consent, the stop, and the deletion. A device that has not been given that secret cannot do any of the three. Replacing the signing key ends the consent. The new key signs again if the notes are to continue. After a stop, starting again takes both signatures, as the first time did.</p>
+  <p>Either account can stop further notes by itself. From that moment the relay records nothing new for that pair. Notes already written were recorded because both accounts agreed, so deleting them takes both signatures. One account cannot sign to allow the log and then erase it alone. If the other account is gone, or refuses, the notes already written stay. A deletion removes the relay's copy. A copy someone already kept elsewhere remains theirs.</p>
+  <p>The signatures bind a relay that follows them. A relay that ignores the signatures can keep a note it was not allowed to keep, or refuse a deletion both accounts signed. That is the same trust the queue already requires.</p>
+  <p>The note can tell a device that something was sent during a gap, and when. It does not bring the envelope back after the queue has expired.</p>
+  <p>Version 0 defines no frames for those signatures. A version 0 relay, including the reference relay, keeps no correspondence note. The default is the whole of what this version does. The rule above is settled for the messages that add the note.</p>
+
+  <h2 id="visible">What stays visible</h2>
+  <p>The directory is public. Anyone who can ask the relay can learn which usernames exist and which public keys they currently publish. Without TLS, the path can also see who connects, when frames are sent, and how large they are. With TLS, that view stops at the path. The relay itself still sees the sizes, the timing, and which mailbox key is attached.</p>
+  <p>The reference client's first send pins the keys the relay just returned and does not wait. The fingerprints are printed. Trusting them is a comparison you still have to make. Later changes stop.</p>
+  <p>Registration can require an invite string inside the signature. That keeps uninvited clients from creating accounts on a relay that asked for one. It is not a secrecy property. The proof that does the cryptographic work is possession of the mailbox secret and the signing secret.</p>
+</main>
+</div>
+</div>
+<footer class="site">
+  <a href="index.html">Signet</a> · <a href="introduction.html">Introduction</a> · <a href="devices.html">Devices</a> · <a href="spec.html">Specification</a>
+</footer>
+</body>
+</html>
