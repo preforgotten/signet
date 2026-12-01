@@ -32,8 +32,7 @@ use tracing::warn;
 use signet_common::crypto;
 use signet_common::enroll;
 use signet_common::keys::Identity;
-use signet_common::rotate;
-use signet_protocol::{self, Envelope, Message, Rotation, PROTOCOL_VERSION};
+use signet_protocol::{self, Envelope, Message, PROTOCOL_VERSION};
 
 use crate::db::{key_hex, Store};
 
@@ -52,9 +51,7 @@ pub const GRANT_PREFIX: &[u8] = b"signet.grant.v0\0";
 
 /// A directory entry returned by lookup.
 pub struct FoundUser {
-    pub public_key: [u8; 32],
     pub signing_key: [u8; 32],
-    pub rotation: Option<Rotation>,
     pub devices: Vec<[u8; 32]>,
     pub epoch: u64,
     pub account_signature: Vec<u8>,
@@ -207,7 +204,7 @@ where
     }
 }
 
-/// Connect to the relay, perform the version handshake, and attach this device.
+/// Open a bound session. The caller sends `sync` when this socket should be the inbox.
 async fn connect(relay: &Relay, id: &Identity) -> Result<Conn> {
     let mut stream = connect_io(relay).await?;
     handshake(&mut stream).await?;
@@ -216,7 +213,7 @@ async fn connect(relay: &Relay, id: &Identity) -> Result<Conn> {
     Ok(stream)
 }
 
-/// Register this mailbox key, or attach it when the username already has a device list.
+/// Bind this mailbox key. Register creates the account. Attach joins one that already lists the key.
 async fn open_session<S>(stream: &mut S, relay: &Relay, id: &Identity) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -338,26 +335,17 @@ pub async fn lookup(relay: &Relay, username: &str) -> Result<Option<FoundUser>> 
     .context("send lookup")?;
     while let Some(msg) = read_frame(&mut stream).await? {
         if let Message::LookupResult {
-            public_key,
             signing_key,
-            rotation,
             devices,
             epoch,
             account_signature,
             ..
         } = msg
         {
-            return Ok(match (public_key, signing_key) {
-                (Some(public_key), Some(signing_key)) if signing_key != [0u8; 32] => {
-                    let devices = if devices.is_empty() {
-                        vec![public_key]
-                    } else {
-                        devices
-                    };
+            return Ok(match signing_key {
+                Some(signing_key) if signing_key != [0u8; 32] && !devices.is_empty() => {
                     Some(FoundUser {
-                        public_key,
                         signing_key,
-                        rotation,
                         devices,
                         epoch,
                         account_signature,
@@ -372,9 +360,14 @@ pub async fn lookup(relay: &Relay, username: &str) -> Result<Option<FoundUser>> 
 
 /// Prove this device's mailbox key so a holder of the account signing secret can add it.
 pub async fn prove_device(relay: &Relay, id: &Identity) -> Result<()> {
+    prove_mailbox(relay, &id.secret_key).await
+}
+
+/// Prove `secret` without attaching the connection as an inbox.
+pub async fn prove_mailbox(relay: &Relay, secret: &SecretKey) -> Result<()> {
     let mut stream = connect_io(relay).await?;
     handshake(&mut stream).await?;
-    let public_key = id.public_key.to_bytes();
+    let public_key = secret.public_key().to_bytes();
     write_frame(&mut stream, &Message::Prove { public_key })
         .await
         .context("send device proof")?;
@@ -385,7 +378,7 @@ pub async fn prove_device(relay: &Relay, id: &Identity) -> Result<()> {
                 challenge_key,
             } => {
                 let (box_nonce, ciphertext) =
-                    enroll::seal_challenge(&id.secret_key, &challenge_key, &nonce)
+                    enroll::seal_challenge(secret, &challenge_key, &nonce)
                         .context("seal device proof")?;
                 write_frame(
                     &mut stream,
@@ -476,68 +469,69 @@ pub async fn send_grant(relay: &Relay, id: &Identity, device_key: [u8; 32]) -> R
     anyhow::bail!("connection closed before the grant was accepted")
 }
 
-/// Publish a new mailbox key and a new signing key, signed by the current one.
+/// Publish the next account document: one new mailbox key and a new signing key.
 ///
-/// The relay moves the username and any queued mail in one step. Envelopes
-/// that arrive before the acknowledgement are opened with the old mailbox
-/// key, or with the new one if a sender already looked up the replacement.
-pub async fn rotate_account(relay: &Relay, id: &mut Identity) -> Result<()> {
+/// The new secret is written beside `identity.json` before the relay sees it.
+/// `publish_ok` renames that file into place. A rejection deletes it. A crash
+/// in between is settled by [`reconcile_pending`], which keeps whichever secret
+/// the relay is publishing.
+pub async fn rotate_account(relay: &Relay, id: &mut Identity, passphrase: &str) -> Result<()> {
     let new_secret = SecretKey::generate(&mut OsRng);
     let mut seed = [0u8; 32];
     OsRng.fill_bytes(&mut seed);
     let new_signing = SigningKey::from_bytes(&seed);
-    let new_public = new_secret.public_key().to_bytes();
     let new_signing_public = new_signing.verifying_key().to_bytes();
-    let old_public = id.public_key.to_bytes();
-    let signature = rotate::sign(
-        &id.signing_key,
-        &id.username,
-        &old_public,
-        &id.signing_public,
-        &new_public,
-        &new_signing_public,
-    );
+    id.write_pending_rotation(&new_secret, &new_signing)
+        .context("write pending rotation")?;
+    if let Err(e) = publish_rotation(relay, id, &new_secret, new_signing_public).await {
+        let _ = id.discard_pending();
+        return Err(e);
+    }
+    id.promote_pending(passphrase)
+        .context("save rotated identity")?;
+    Ok(())
+}
 
-    let mut stream = connect(relay, id).await?;
-    write_frame(
-        &mut stream,
-        &Message::Rotate {
-            public_key: new_public,
-            signing_key: new_signing_public,
-            signature,
-        },
+async fn publish_rotation(
+    relay: &Relay,
+    id: &Identity,
+    new_secret: &SecretKey,
+    new_signing_public: [u8; 32],
+) -> Result<()> {
+    prove_mailbox(relay, new_secret).await?;
+    let found = lookup(relay, &id.username)
+        .await?
+        .context("this account is not registered")?;
+    publish_account(
+        relay,
+        id,
+        found.epoch.max(1) + 1,
+        new_signing_public,
+        vec![new_secret.public_key().to_bytes()],
     )
     .await
-    .context("send rotate")?;
+}
 
-    while let Some(msg) = read_frame(&mut stream).await? {
-        match msg {
-            Message::Deliver { envelope } => {
-                let sealed = crypto::SealedMessage {
-                    sender_pk: envelope.from,
-                    nonce: envelope.nonce,
-                    ciphertext: envelope.ciphertext,
-                };
-                if crypto::open(&sealed, &id.secret_key).is_err()
-                    && crypto::open(&sealed, &new_secret).is_err()
-                {
-                    warn!(
-                        "queued envelope {} did not open during rotation",
-                        envelope.id
-                    );
-                }
-                let _ = write_frame(&mut stream, &Message::Ack { id: envelope.id }).await;
-            }
-            Message::RotateOk => {
-                id.commit_rotation(new_secret, new_signing)
-                    .context("save rotated identity")?;
-                return Ok(());
-            }
-            Message::RotateError { reason } => anyhow::bail!("rotation rejected: {reason}"),
-            _ => {}
-        }
+/// If a pending rotation matches the published account, keep it. If the relay
+/// still has the previous keys, delete it. A lookup failure leaves the file.
+pub async fn reconcile_pending(relay: &Relay, id: &mut Identity, passphrase: &str) -> Result<()> {
+    if !id.pending_path().exists() {
+        return Ok(());
     }
-    anyhow::bail!("connection closed before rotation completed")
+    let pending = signet_common::keys::load(&id.pending_path(), passphrase)
+        .context("read pending rotation")?;
+    let found = lookup(relay, &id.username).await?;
+    let published = found.is_some_and(|found| {
+        found.signing_key == pending.signing_public
+            && found.devices.contains(&pending.public_key.to_bytes())
+    });
+    if published {
+        id.promote_pending(passphrase)
+            .context("keep the published rotation")?;
+    } else {
+        id.discard_pending().context("discard unpublished rotation")?;
+    }
+    Ok(())
 }
 
 /// Resolve a public key to its username on the relay (for display).
@@ -816,20 +810,29 @@ async fn handle_deliver(
         Ok(plaintext) => {
             let from_hex = key_hex(&envelope.from);
             let to_hex = key_hex(&envelope.to);
-            if plaintext.starts_with(GRANT_PREFIX) && plaintext.len() >= GRANT_PREFIX.len() + 32 {
-                let seed_bytes = &plaintext[GRANT_PREFIX.len()..GRANT_PREFIX.len() + 32];
+            if plaintext.len() == GRANT_PREFIX.len() + 32 && plaintext.starts_with(GRANT_PREFIX) {
                 let mut seed = [0u8; 32];
-                seed.copy_from_slice(seed_bytes);
-                if let Err(e) = id.adopt_account_key(seed) {
-                    warn!("failed to store the account signing key: {e}");
-                    return false;
+                seed.copy_from_slice(&plaintext[GRANT_PREFIX.len()..]);
+                let offered = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+                match lookup(relay, &id.username).await {
+                    Ok(Some(found)) if found.signing_key == offered => {
+                        if let Err(e) = id.adopt_account_key(seed) {
+                            warn!("failed to store the account signing key: {e}");
+                            return false;
+                        }
+                        println!(
+                            "\nThis phone can now change the account. It holds the only new copy of the signing secret unless another device still has one."
+                        );
+                        println!("Signing fingerprint: {}", id.signing_fingerprint());
+                        print_prompt();
+                        return true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!("could not check a grant against the account: {e:#}");
+                        return false;
+                    }
                 }
-                println!(
-                    "\nThis phone can now change the account. It holds the only new copy of the signing secret unless another device still has one."
-                );
-                println!("Signing fingerprint: {}", id.signing_fingerprint());
-                print_prompt();
-                return true;
             }
             let body = String::from_utf8_lossy(&plaintext).into_owned();
             if let Err(e) =

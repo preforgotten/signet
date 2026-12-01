@@ -63,6 +63,31 @@ pub struct Conversation {
 /// Shown when a stored body cannot be opened with this storage key.
 const UNREADABLE: &str = "[unable to decrypt]";
 
+fn ensure_pin_epoch(conn: &Connection) -> Result<()> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(pins)")
+        .context("inspect pins")?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .context("read pins columns")?;
+    let mut has_epoch = false;
+    for name in names {
+        if name.context("read pins column")? == "epoch" {
+            has_epoch = true;
+        }
+    }
+    if !has_epoch {
+        conn.execute(
+            "ALTER TABLE pins ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .context("add pin epoch")?;
+    }
+    Ok(())
+}
+
+
+
 /// The local message store.
 pub struct Store {
     conn: Mutex<Connection>,
@@ -101,6 +126,7 @@ impl Store {
             );",
         )
         .context("create tables")?;
+        ensure_pin_epoch(&conn)?;
         seal_legacy_bodies(&conn, storage_key)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -166,20 +192,10 @@ impl Store {
         Ok(rows.next().transpose()?)
     }
 
-    /// The mailbox and signing keys pinned for a username, if any.
-    pub fn pin(&self, username: &str) -> Result<Option<([u8; 32], [u8; 32])>> {
+    /// The mailbox key, signing key, and epoch pinned for a username, if any.
+    pub fn pin(&self, username: &str) -> Result<Option<([u8; 32], [u8; 32], u64)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT public_key, signing_key FROM pins WHERE username = ?1")
-            .context("prepare pin query")?;
-        let mut rows = stmt.query_map(rusqlite::params![username], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let Some(row) = rows.next() else {
-            return Ok(None);
-        };
-        let (public_hex, signing_hex) = row.context("read pin")?;
-        Ok(Some((parse_key(&public_hex)?, parse_key(&signing_hex)?)))
+        self.pin_locked(&conn, username)
     }
 
     /// Mailbox keys already confirmed for a username.
@@ -194,7 +210,7 @@ impl Store {
             out.push(parse_key(&row.context("read device pin")?)?);
         }
         if out.is_empty() {
-            if let Some((public, _)) = self.pin_locked(&conn, username)? {
+            if let Some((public, _, _)) = self.pin_locked(&conn, username)? {
                 out.push(public);
             }
         }
@@ -205,35 +221,47 @@ impl Store {
         &self,
         conn: &rusqlite::Connection,
         username: &str,
-    ) -> Result<Option<([u8; 32], [u8; 32])>> {
+    ) -> Result<Option<([u8; 32], [u8; 32], u64)>> {
         let mut stmt = conn
-            .prepare("SELECT public_key, signing_key FROM pins WHERE username = ?1")
+            .prepare("SELECT public_key, signing_key, epoch FROM pins WHERE username = ?1")
             .context("prepare pin query")?;
         let mut rows = stmt.query_map(rusqlite::params![username], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u64>(2)?,
+            ))
         })?;
         let Some(row) = rows.next() else {
             return Ok(None);
         };
-        let (public_hex, signing_hex) = row.context("read pin")?;
-        Ok(Some((parse_key(&public_hex)?, parse_key(&signing_hex)?)))
+        let (public_hex, signing_hex, epoch) = row.context("read pin")?;
+        Ok(Some((
+            parse_key(&public_hex)?,
+            parse_key(&signing_hex)?,
+            epoch,
+        )))
     }
 
-    /// Remember the signing key and every confirmed mailbox key.
+    /// Remember the signing key, the epoch, and every confirmed mailbox key.
     pub fn set_pin(
         &self,
         username: &str,
         devices: &[[u8; 32]],
         signing_key: &[u8; 32],
+        epoch: u64,
     ) -> Result<()> {
         let Some(first) = devices.first() else {
             anyhow::bail!("cannot pin an empty device list");
         };
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO pins (username, public_key, signing_key) VALUES (?1, ?2, ?3)
-             ON CONFLICT(username) DO UPDATE SET public_key = excluded.public_key, signing_key = excluded.signing_key",
-            rusqlite::params![username, key_hex(first), key_hex(signing_key)],
+            "INSERT INTO pins (username, public_key, signing_key, epoch) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(username) DO UPDATE SET
+                public_key = excluded.public_key,
+                signing_key = excluded.signing_key,
+                epoch = excluded.epoch",
+            rusqlite::params![username, key_hex(first), key_hex(signing_key), epoch],
         )
         .context("save pin")?;
         conn.execute(

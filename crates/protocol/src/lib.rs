@@ -13,4 +13,4 @@ mod messages;
 
 pub use codec::decode_body;
 pub use frame::{body_len, encode_frame, read_frame, write_frame, MAX_FRAME_BYTES};
-pub use messages::{tag, Envelope, Message, Rotation, PROTOCOL_VERSION};
+pub use messages::{tag, Envelope, Message, PROTOCOL_VERSION};

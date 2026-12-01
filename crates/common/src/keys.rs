@@ -109,6 +109,64 @@ impl Identity {
         crate::crypto::fingerprint_bytes(&self.signing_public)
     }
 
+    /// Sidecar written before a rotation is published.
+    pub fn pending_path(&self) -> PathBuf {
+        self.path.with_file_name("identity.pending.json")
+    }
+
+    /// Write the replacement keys beside `identity.json`. The current file stays
+    /// until [`Self::promote_pending`] renames this one over it.
+    pub fn write_pending_rotation(
+        &self,
+        new_secret: &SecretKey,
+        new_signing: &SigningKey,
+    ) -> Result<(), KeyError> {
+        let file = KeyFile {
+            username: self.username.clone(),
+            public_key: new_secret.public_key().to_bytes(),
+            signing_key: new_signing.verifying_key().to_bytes(),
+            private_key_enc: encrypt_private_key(new_secret, &self.wrap_key),
+            signing_secret_enc: Some(encrypt_with_nonce(
+                &new_signing.to_bytes(),
+                &self.wrap_key,
+            )),
+            previous_public_key: Some(self.public_key.to_bytes()),
+            previous_secret_enc: Some(encrypt_with_nonce(
+                &self.secret_key.to_bytes(),
+                &self.wrap_key,
+            )),
+            storage_key_enc: Some(encrypt_with_nonce(
+                self.storage_key.as_slice(),
+                &self.wrap_key,
+            )),
+            kdf: self.kdf.clone(),
+        };
+        let json = serde_json::to_vec_pretty(&file)?;
+        let path = self.pending_path();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Make the pending rotation the identity file and load it.
+    pub fn promote_pending(&mut self, passphrase: &str) -> Result<(), KeyError> {
+        let pending = self.pending_path();
+        let dest = self.path.clone();
+        std::fs::rename(&pending, &dest)?;
+        *self = load(&dest, passphrase)?;
+        Ok(())
+    }
+
+    /// Delete a pending rotation the relay did not publish.
+    pub fn discard_pending(&self) -> Result<(), KeyError> {
+        let path = self.pending_path();
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
     /// Replace the mailbox and signing keys. The old mailbox key is kept
     /// until [`Self::clear_previous`] so envelopes sealed to it can still open.
     pub fn commit_rotation(
@@ -164,7 +222,11 @@ impl Identity {
             kdf: self.kdf.clone(),
         };
         let json = serde_json::to_vec_pretty(&keyfile)?;
-        std::fs::write(&self.path, json)?;
+        // A direct write truncates the only copy of the signing secret. The
+        // temp file keeps the previous identity.json intact until the rename.
+        let tmp = self.path.with_extension("tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 }

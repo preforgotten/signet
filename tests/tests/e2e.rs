@@ -117,7 +117,7 @@ fn rotation_asks_before_the_next_message() {
     home.rotate(&server.addr(), "alice");
 
     bob.send("alice: next\n");
-    bob.wait_for("signed a key rotation");
+    bob.wait_for("changed account signing key");
     bob.send("n\n");
     bob.wait_for("not accepted");
     bob.quit();

@@ -391,7 +391,8 @@ async fn register(args: &Args) -> Result<()> {
     let dir = resolve_data_dir(args)?;
     let identity = identity_path(&dir);
     let pass = prompt_passphrase("Passphrase: ")?;
-    let id = keys::load(&identity, &pass).context("failed to load identity")?;
+    let mut id = keys::load(&identity, &pass).context("failed to load identity")?;
+    net::reconcile_pending(&relay_of(args), &mut id, &pass).await?;
     net::register(&relay_of(args), &id).await?;
     println!("Registered {} with {}", id.username, args.server);
     println!("  mailbox {}", id.fingerprint());
@@ -405,11 +406,12 @@ async fn rotate_keys(args: &Args) -> Result<()> {
     let identity = identity_path(&dir);
     let pass = prompt_passphrase("Passphrase: ")?;
     let mut id = keys::load(&identity, &pass).context("failed to load identity")?;
+    net::reconcile_pending(&relay_of(args), &mut id, &pass).await?;
     let found = lookup_account(args, &id.username).await?;
     ensure_account_signer(&id, &found)?;
     let old_box = id.fingerprint();
     let old_sign = id.signing_fingerprint();
-    net::rotate_account(&relay_of(args), &mut id).await?;
+    net::rotate_account(&relay_of(args), &mut id, &pass).await?;
     println!("Rotated {}.", id.username);
     println!("  was mailbox {old_box}");
     println!("  was signing {old_sign}");
@@ -425,13 +427,15 @@ async fn lookup(args: &Args, username: &str) -> Result<()> {
         Some(found) => {
             println!("{username}:");
             println!(
-                "  mailbox {}",
-                signet_common::crypto::fingerprint_bytes(&found.public_key)
-            );
-            println!(
                 "  signing {}",
                 signet_common::crypto::fingerprint_bytes(&found.signing_key)
             );
+            for device in &found.devices {
+                println!(
+                    "  device {}",
+                    signet_common::crypto::fingerprint_bytes(device)
+                );
+            }
         }
         None => println!("{username}: not found"),
     }
@@ -443,7 +447,8 @@ async fn chat(args: &Args) -> Result<()> {
     let dir = resolve_data_dir(args)?;
     let identity = identity_path(&dir);
     let pass = prompt_passphrase("Passphrase: ")?;
-    let id = keys::load(&identity, &pass).context("failed to load identity")?;
+    let mut id = keys::load(&identity, &pass).context("failed to load identity")?;
+    net::reconcile_pending(&relay_of(args), &mut id, &pass).await?;
 
     let store = Arc::new(Store::open(&db_path(&dir), &id.storage_key)?);
 
@@ -488,10 +493,15 @@ async fn chat(args: &Args) -> Result<()> {
                         match net::lookup(&relay, name).await? {
                             Some(found) => {
                                 println!(
-                                    "{name}: mailbox {} signing {}",
-                                    signet_common::crypto::fingerprint_bytes(&found.public_key),
+                                    "{name}: signing {}",
                                     signet_common::crypto::fingerprint_bytes(&found.signing_key)
                                 );
+                                for device in &found.devices {
+                                    println!(
+                                        "  device {}",
+                                        signet_common::crypto::fingerprint_bytes(device)
+                                    );
+                                }
                             }
                             None => println!("{name}: not found"),
                         }
@@ -599,7 +609,12 @@ async fn confirmed_devices(
     let signing = signet_common::crypto::fingerprint_bytes(&found.signing_key);
     match store.pin(username)? {
         None => {
-            store.set_pin(username, &found.devices, &found.signing_key)?;
+            store.set_pin(
+                username,
+                &found.devices,
+                &found.signing_key,
+                found.epoch.max(1),
+            )?;
             println!("Pinned {username}.");
             println!("  signing {signing}");
             for device in &found.devices {
@@ -610,94 +625,82 @@ async fn confirmed_devices(
             }
             Ok(Some(found.devices))
         }
-        Some((pinned_mailbox, pinned_signing)) => {
-            if pinned_signing != found.signing_key {
-                if account_signed_by(&pinned_signing) {
+        Some((pinned_mailbox, pinned_signing, pinned_epoch)) => {
+            let known = store.pinned_devices(username)?;
+            let same_signing = pinned_signing == found.signing_key;
+            let same_devices = same_device_set(&known, &found.devices);
+            if same_signing && same_devices && (pinned_epoch == 0 || found.epoch == pinned_epoch) {
+                if pinned_epoch == 0 {
+                    store.set_pin(
+                        username,
+                        &found.devices,
+                        &found.signing_key,
+                        found.epoch.max(1),
+                    )?;
+                }
+                return Ok(Some(known));
+            }
+            let newer = found.epoch > pinned_epoch;
+            if newer && account_signed_by(&pinned_signing) {
+                if !same_signing {
                     println!("{username} changed account signing key.");
                     println!("  signing {signing}");
-                    if !prompt_confirm("Accept it after comparing that fingerprint out of band?")? {
-                        println!("not accepted");
-                        return Ok(None);
-                    }
-                } else if rotation_signed(&found, username, pinned_mailbox, pinned_signing) {
-                    let mailbox = signet_common::crypto::fingerprint_bytes(&found.public_key);
-                    println!("{username} signed a key rotation.");
-                    println!("  mailbox {mailbox}");
-                    println!("  signing {signing}");
-                    if !prompt_confirm("Accept it after comparing those fingerprints out of band?")?
+                    if !prompt_confirm("Accept it after comparing that fingerprint out of band?")?
                     {
                         println!("not accepted");
                         return Ok(None);
                     }
-                    store.rebind_partner(
-                        &key_hex(&pinned_mailbox),
-                        &key_hex(&found.public_key),
-                        username,
-                    )?;
-                    store.set_pin(username, &found.devices, &found.signing_key)?;
-                    return Ok(Some(found.devices));
-                } else {
+                }
+                let mut accepted = known.clone();
+                for device in &found.devices {
+                    if accepted.contains(device) {
+                        continue;
+                    }
                     println!(
-                        "{username}'s signing key changed and the pinned key did not sign it."
+                        "{username} added a device: {}",
+                        signet_common::crypto::fingerprint_bytes(device)
                     );
+                    if !prompt_confirm(
+                        "Seal messages to this device after comparing the fingerprint?",
+                    )? {
+                        println!("skipping that device");
+                        continue;
+                    }
+                    accepted.push(*device);
+                }
+                accepted.retain(|d| found.devices.contains(d));
+                if accepted.is_empty() {
+                    println!("no confirmed devices for {username}");
                     return Ok(None);
                 }
-            } else if !found.account_signature.is_empty() && !account_signed_by(&found.signing_key)
-            {
-                println!("{username}'s device list signature did not verify.");
+                if !accepted.contains(&pinned_mailbox) {
+                    if let Some(new_key) = accepted.first() {
+                        store.rebind_partner(
+                            &key_hex(&pinned_mailbox),
+                            &key_hex(new_key),
+                            username,
+                        )?;
+                    }
+                }
+                store.set_pin(username, &accepted, &found.signing_key, found.epoch)?;
+                return Ok(Some(accepted));
+            }
+            if !same_signing {
+                println!("{username}'s signing key changed and the pinned key did not sign it.");
                 return Ok(None);
             }
-            let known = store.pinned_devices(username)?;
-            let mut accepted = known.clone();
-            for device in &found.devices {
-                if accepted.contains(device) {
-                    continue;
-                }
-                println!(
-                    "{username} added a device: {}",
-                    signet_common::crypto::fingerprint_bytes(device)
-                );
-                if !prompt_confirm("Seal messages to this device after comparing the fingerprint?")?
-                {
-                    println!("skipping that device");
-                    continue;
-                }
-                accepted.push(*device);
-            }
-            accepted.retain(|d| found.devices.contains(d));
-            if accepted.is_empty() {
-                println!("no confirmed devices for {username}");
-                return Ok(None);
-            }
-            if !accepted.contains(&pinned_mailbox) {
-                if let Some(new_key) = accepted.first() {
-                    store.rebind_partner(&key_hex(&pinned_mailbox), &key_hex(new_key), username)?;
-                }
-            }
-            store.set_pin(username, &accepted, &found.signing_key)?;
-            Ok(Some(accepted))
+            println!("{username}: keeping the pinned device list");
+            Ok(Some(known))
         }
     }
 }
 
-fn rotation_signed(
-    found: &net::FoundUser,
-    username: &str,
-    pinned_mailbox: [u8; 32],
-    pinned_signing: [u8; 32],
-) -> bool {
-    found.rotation.as_ref().is_some_and(|rot| {
-        rot.previous_public_key == pinned_mailbox
-            && rot.previous_signing_key == pinned_signing
-            && signet_common::rotate::verify(
-                &pinned_signing,
-                &rot.signature,
-                username,
-                &pinned_mailbox,
-                &found.public_key,
-                &found.signing_key,
-            )
-    })
+fn same_device_set(left: &[[u8; 32]], right: &[[u8; 32]]) -> bool {
+    let mut left = left.to_vec();
+    let mut right = right.to_vec();
+    left.sort();
+    right.sort();
+    left == right
 }
 
 const MAIN_DEVICE_WARNING: &str = "\
@@ -708,7 +711,10 @@ The relay cannot replace it. Keep a backup of identity.json and the passphrase."
 async fn load_id(args: &Args) -> Result<signet_common::keys::Identity> {
     let dir = resolve_data_dir(args)?;
     let pass = prompt_passphrase("Passphrase: ")?;
-    signet_common::keys::load(&identity_path(&dir), &pass).context("failed to load identity")
+    let mut id =
+        signet_common::keys::load(&identity_path(&dir), &pass).context("failed to load identity")?;
+    net::reconcile_pending(&relay_of(args), &mut id, &pass).await?;
+    Ok(id)
 }
 
 async fn devices(args: &Args, username: &str) -> Result<()> {

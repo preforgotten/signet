@@ -5,7 +5,7 @@
 //!
 //! Delivery is at-least-once. The server's per-recipient queue is the single
 //! source of truth. Every message is queued first, and is removed from the
-//! queue only when the recipient ACKs it. If the recipient is online, a copy
+//! queue only when the recipient ACKs it. If the mailbox key has an inbox, a copy
 //! is also pushed to their live connection, but the queued copy stays until
 //! the ACK.
 //!
@@ -36,9 +36,6 @@ pub mod tag {
     pub const DELIVER: u8 = 16;
     pub const ACK: u8 = 17;
     pub const SYNC: u8 = 18;
-    pub const ROTATE: u8 = 19;
-    pub const ROTATE_OK: u8 = 20;
-    pub const ROTATE_ERROR: u8 = 21;
     pub const REGISTER_CHALLENGE: u8 = 22;
     pub const REGISTER_FINISH: u8 = 23;
     pub const PROVE: u8 = 24;
@@ -68,7 +65,7 @@ pub enum Message {
     Register {
         username: String,
         public_key: [u8; 32],
-        /// Ed25519 public key. Signs a later rotation.
+        /// Ed25519 public key. Signs the next account document.
         signing_key: [u8; 32],
     },
     /// Server → Client: a fresh nonce and the relay's challenge key.
@@ -95,14 +92,11 @@ pub enum Message {
 
     /// Client → Server: request a user's public key.
     Lookup { username: String },
-    /// Server → Client: the requested public key (or not found).
+    /// Server → Client: the account document, or an empty one when the username is unknown.
     LookupResult {
         username: String,
-        public_key: Option<[u8; 32]>,
-        /// Ed25519 public key, present whenever `public_key` is.
+        /// Ed25519 public key. Absent when the username is unknown.
         signing_key: Option<[u8; 32]>,
-        /// The latest signed rotation, if this account has rotated.
-        rotation: Option<Rotation>,
         /// Mailbox key of every device. Empty when the username is unknown.
         devices: Vec<[u8; 32]>,
         /// Account document epoch. Zero when the username is unknown.
@@ -137,7 +131,7 @@ pub enum Message {
     ///
     /// The connection must have just completed [`Message::Prove`] for that key.
     Attach { username: String },
-    /// Server → Client: this connection now receives that device's queue.
+    /// Server → Client: this connection is bound to that mailbox key. It does not yet receive.
     AttachOk,
     /// Server → Client: the mailbox key is not on the account, or it was not proved.
     AttachError { reason: String },
@@ -170,28 +164,6 @@ pub enum Message {
 
     /// Client → Server: fetch all queued messages (used after reconnect).
     Sync,
-
-    /// Client → Server: replace this connection's mailbox and signing keys.
-    ///
-    /// The signature is Ed25519 over the statement in `signet_common::rotate`,
-    /// made by the signing key currently registered for this connection.
-    Rotate {
-        public_key: [u8; 32],
-        signing_key: [u8; 32],
-        signature: [u8; 64],
-    },
-    /// Server → Client: the directory and queue now use the new key.
-    RotateOk,
-    /// Server → Client: the rotation was rejected.
-    RotateError { reason: String },
-}
-
-/// A signed key replacement stored by the relay and returned with lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rotation {
-    pub previous_public_key: [u8; 32],
-    pub previous_signing_key: [u8; 32],
-    pub signature: [u8; 64],
 }
 
 /// A single encrypted message as seen by the server.

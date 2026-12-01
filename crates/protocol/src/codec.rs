@@ -11,7 +11,7 @@ use std::io::{Error, ErrorKind};
 
 use crate::frame::MAX_FRAME_BYTES;
 use crate::messages::tag;
-use crate::{Envelope, Message, Rotation};
+use crate::{Envelope, Message};
 
 pub fn encode_body(msg: &Message) -> std::io::Result<Vec<u8>> {
     let mut w = Writer::default();
@@ -64,26 +64,14 @@ pub fn encode_body(msg: &Message) -> std::io::Result<Vec<u8>> {
         }
         Message::LookupResult {
             username,
-            public_key,
             signing_key,
-            rotation,
             devices,
             epoch,
             account_signature,
         } => {
             w.u8(tag::LOOKUP_RESULT);
             w.str(username)?;
-            write_opt32(&mut w, public_key);
             write_opt32(&mut w, signing_key);
-            match rotation {
-                None => w.u8(0),
-                Some(rot) => {
-                    w.u8(1);
-                    w.bytes(&rot.previous_public_key);
-                    w.bytes(&rot.previous_signing_key);
-                    w.bytes(&rot.signature);
-                }
-            }
             w.u64(*epoch);
             let count: u32 = devices
                 .len()
@@ -190,21 +178,6 @@ pub fn encode_body(msg: &Message) -> std::io::Result<Vec<u8>> {
             w.u8(tag::ATTACH_ERROR);
             w.str(reason)?;
         }
-        Message::Rotate {
-            public_key,
-            signing_key,
-            signature,
-        } => {
-            w.u8(tag::ROTATE);
-            w.bytes(public_key);
-            w.bytes(signing_key);
-            w.bytes(signature);
-        }
-        Message::RotateOk => w.u8(tag::ROTATE_OK),
-        Message::RotateError { reason } => {
-            w.u8(tag::ROTATE_ERROR);
-            w.str(reason)?;
-        }
     }
     if w.buf.len() > MAX_FRAME_BYTES as usize {
         return Err(invalid(format!(
@@ -249,17 +222,7 @@ pub fn decode_body(body: &[u8]) -> std::io::Result<Message> {
         tag::LOOKUP => Message::Lookup { username: r.str()? },
         tag::LOOKUP_RESULT => {
             let username = r.str()?;
-            let public_key = read_opt32(&mut r)?;
             let signing_key = read_opt32(&mut r)?;
-            let rotation = if r.flag()? {
-                Some(Rotation {
-                    previous_public_key: r.arr()?,
-                    previous_signing_key: r.arr()?,
-                    signature: r.arr()?,
-                })
-            } else {
-                None
-            };
             let epoch = r.u64()?;
             let count = r.u32()? as usize;
             if count > r.remaining() / 32 {
@@ -272,9 +235,7 @@ pub fn decode_body(body: &[u8]) -> std::io::Result<Message> {
             let account_signature = r.blob()?;
             Message::LookupResult {
                 username,
-                public_key,
                 signing_key,
-                rotation,
                 devices,
                 epoch,
                 account_signature,
@@ -343,13 +304,6 @@ pub fn decode_body(body: &[u8]) -> std::io::Result<Message> {
         tag::ATTACH => Message::Attach { username: r.str()? },
         tag::ATTACH_OK => Message::AttachOk,
         tag::ATTACH_ERROR => Message::AttachError { reason: r.str()? },
-        tag::ROTATE => Message::Rotate {
-            public_key: r.arr()?,
-            signing_key: r.arr()?,
-            signature: r.arr()?,
-        },
-        tag::ROTATE_OK => Message::RotateOk,
-        tag::ROTATE_ERROR => Message::RotateError { reason: r.str()? },
         other => return Err(invalid(format!("unknown message tag {other}"))),
     };
     if r.i != r.buf.len() {
@@ -558,22 +512,14 @@ mod tests {
             },
             Message::LookupResult {
                 username: "bob".into(),
-                public_key: None,
                 signing_key: None,
-                rotation: None,
                 devices: vec![],
                 epoch: 0,
                 account_signature: vec![],
             },
             Message::LookupResult {
                 username: "bob".into(),
-                public_key: Some(key),
                 signing_key: Some([5u8; 32]),
-                rotation: Some(Rotation {
-                    previous_public_key: [1u8; 32],
-                    previous_signing_key: [2u8; 32],
-                    signature: [3u8; 64],
-                }),
                 devices: vec![key],
                 epoch: 1,
                 account_signature: vec![9, 9],
@@ -624,15 +570,6 @@ mod tests {
             },
             Message::Ack { id: "m1".into() },
             Message::Sync,
-            Message::Rotate {
-                public_key: key,
-                signing_key: [5u8; 32],
-                signature: [6u8; 64],
-            },
-            Message::RotateOk,
-            Message::RotateError {
-                reason: "bad signature".into(),
-            },
         ];
         for msg in messages {
             let body = encode_body(&msg).unwrap();

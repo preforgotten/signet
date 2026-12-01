@@ -41,7 +41,7 @@
   <h2 id="queues">One queue per mailbox key</h2>
   <p>The relay stores a queue for each mailbox key. It does not copy one envelope onto every device. A sender who wants every device to receive the text looks up the list and seals one envelope to each mailbox key they have confirmed.</p>
   <p>A device that is offline keeps its own queue. The reference relay holds an undelivered envelope for 7 days, then drops it. A device that returns inside that window sends <code>sync</code> and receives what is still waiting. A device that misses the window has missed those envelopes. By default the relay also keeps no note that they existed. A note of who sent mail to whom is a separate record, kept only when both accounts have agreed to it, as described in the <a href="security.html#log">security notes</a>.</p>
-  <p>One live connection is attached to one mailbox key. The newest attach or register for that key becomes the live connection. Mail for a different device on the same account stays in that device's queue.</p>
+  <p>A connection is bound to one mailbox key by register or attach. That lets it send and publish. The inbox is separate: the connection that sent <code>sync</code>. There is one inbox per mailbox key. A command does not send <code>sync</code>, so a chat session on that key keeps receiving. Mail for a different device on the same account stays in that device's queue.</p>
 
   <h2 id="adding">Adding a device</h2>
   <ol>
@@ -57,17 +57,17 @@
   <div class="callout warn">
     <p>Signet Chat says this at three moments: when the account is created, again before the signing secret is sealed to another device, and again when a device that holds it is removed. Keep a backup of <code>identity.json</code> and the passphrase. That file and that passphrase are the recovery. A dead phone with no backup is the end of changes to the account.</p>
   </div>
-  <p>Moving the secret is an ordinary envelope, sealed to the destination mailbox key. The plaintext is the 15 bytes <code>signet.grant.v0</code>, one zero byte, and the 32-byte Ed25519 seed. The relay treats it as any other envelope. The receiving device stores the seed and can then publish.</p>
+  <p>Moving the secret is an ordinary envelope, sealed to the destination mailbox key. The plaintext is the 15 bytes <code>signet.grant.v0</code>, one zero byte, and the 32-byte Ed25519 seed. The relay treats it as any other envelope. The receiving device stores the seed only when its public key is the signing key already published for the account. It can then publish. A seed that does not match is left as an ordinary message.</p>
   <p>Send that envelope while the current device still works, and only to a mailbox key you have confirmed. Anyone who can open that device's queue can read the seed. A later copy of that mailbox secret, together with a saved copy of the frame, can read it too. That is the same property as any other seal, described in the <a href="security.html">security notes</a>. Wipe the old device after the new one has stored the secret.</p>
   <p>In Signet Chat the command is <code>device-grant</code>. It prints the warning and asks before it sends.</p>
 
   <h2 id="removing">Removing a device</h2>
   <p>Publish the next epoch without that mailbox key. The relay drops the removed key's queue. Mail that was waiting there is gone.</p>
-  <p>If the device publishing the list removes its own key and the new list adds exactly one key, the waiting queue moves to that new key and the connection stays attached to it. Any other removal of the publisher's own key drops that queue, and the connection is no longer attached.</p>
+  <p>If the device publishing the list removes its own key and the new list adds exactly one key, the waiting queue moves to that new key. The inbox moves with it only when that same socket had already asked to receive mail. Any other removal of the publisher's own key drops that queue.</p>
   <p>An empty list is rejected. An account always has at least one mailbox key.</p>
 
   <h2 id="rotate">Rotation is the one-device replacement</h2>
-  <p><code>rotate</code> replaces the account with one new mailbox key and one new signing key, signed by the old signing key. Queues belonging to every other device are dropped. Mail still waiting on the old mailbox key moves to the new one, still sealed to the old key.</p>
+  <p><code>rotate</code> publishes the next account document: epoch plus one, one new mailbox key, and a new signing key, signed by the current signing key. The new secret is written down before the relay accepts it. Queues belonging to every other device are dropped. Mail still waiting on the old mailbox key moves to the new one, still sealed to the old key.</p>
   <p>Use the device list when the other phones should stay. Use <code>rotate</code> when the account is being replaced outright.</p>
 
   <h2 id="history">History stays where it was opened</h2>
@@ -75,7 +75,7 @@
 
   <h2 id="fingerprints">Fingerprints</h2>
   <p>The reference fingerprint is hex of the first 8 bytes of SHA-256, with the bytes separated by colons. Compare the signing key and each mailbox key on a channel that is not this relay.</p>
-  <p>The reference client pins the keys a lookup returns the first time it sends, prints the fingerprints, and does not wait. Compare them before you trust that first pin. After that, a new mailbox key or a new signing key is a stop. A signing-key change is accepted for consideration only when it verifies under the pinned key. An unsigned change is refused.</p>
+  <p>The reference client pins the keys a lookup returns the first time it sends, including the epoch, prints the fingerprints, and does not wait. Compare them before you trust that first pin. After that, the pin changes only for a newer epoch whose signature verifies under the pinned signing key. A new mailbox key still waits for a fingerprint comparison. An empty signature, or an older list, leaves the pin where it is.</p>
 </main>
 </div>
 </div>

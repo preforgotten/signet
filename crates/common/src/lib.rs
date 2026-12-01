@@ -9,7 +9,6 @@ pub mod crypto;
 pub mod enroll;
 pub mod keys;
 pub mod paths;
-pub mod rotate;
 pub mod util;
 
 /// A convenience alias for a boxed error used across the crates.

@@ -290,7 +290,6 @@ where
                 ) {
                     Ok(()) => {
                         my_key = Some(challenge.public_key);
-                        state.connect(&challenge.public_key, tx.clone());
                         info!("{addr}: registered as {}", challenge.username);
                         pending = None;
                         let _ = tx.send(Message::RegisterOk).await;
@@ -305,24 +304,24 @@ where
                 let _ = tx
                     .send(Message::LookupResult {
                         username: u,
-                        public_key: found.as_ref().map(|r| r.public_key),
-                        signing_key: found.as_ref().map(|r| r.signing_key),
-                        devices: found.as_ref().map(|r| r.device_keys()).unwrap_or_default(),
-                        epoch: found.as_ref().map(|r| r.epoch.max(1)).unwrap_or(0),
+                        signing_key: found.as_ref().and_then(|r| {
+                            (r.signing_key != [0u8; 32]).then_some(r.signing_key)
+                        }),
+                        devices: found
+                            .as_ref()
+                            .filter(|r| r.signing_key != [0u8; 32])
+                            .map(|r| r.device_keys())
+                            .unwrap_or_default(),
+                        epoch: found
+                            .as_ref()
+                            .filter(|r| r.signing_key != [0u8; 32])
+                            .map(|r| r.epoch.max(1))
+                            .unwrap_or(0),
                         account_signature: found
                             .as_ref()
+                            .filter(|r| r.signing_key != [0u8; 32])
                             .map(|r| r.account_signature.clone())
                             .unwrap_or_default(),
-                        rotation: found.and_then(|r| {
-                            r.rotation.and_then(|rot| {
-                                let signature: [u8; 64] = rot.signature.try_into().ok()?;
-                                Some(signet_protocol::Rotation {
-                                    previous_public_key: rot.previous_public_key,
-                                    previous_signing_key: rot.previous_signing_key,
-                                    signature,
-                                })
-                            })
-                        }),
                     })
                     .await;
             }
@@ -379,15 +378,15 @@ where
                         .await;
                     continue;
                 };
-                match state.publish(current, epoch, signing_key, devices, signature) {
+                match state.publish(current, epoch, signing_key, devices, signature, Some(&tx))
+                {
                     Ok(Some(attached)) => {
                         my_key = Some(attached);
-                        state.connect(&attached, tx.clone());
                         let _ = tx.send(Message::PublishOk).await;
                     }
                     Ok(None) => {
                         if let Some(k) = my_key.take() {
-                            state.disconnect(&k);
+                            state.clear_inbox(&k, &tx);
                         }
                         let _ = tx.send(Message::PublishOk).await;
                     }
@@ -410,7 +409,6 @@ where
                     .is_some_and(|record| record.device_keys().contains(&key));
                 if on_account {
                     my_key = Some(key);
-                    state.connect(&key, tx.clone());
                     let _ = tx.send(Message::AttachOk).await;
                 } else {
                     let _ = tx
@@ -418,26 +416,6 @@ where
                             reason: "this mailbox key is not on the account".into(),
                         })
                         .await;
-                }
-            }
-            Message::Rotate {
-                public_key,
-                signing_key,
-                signature,
-            } => {
-                let Some(old) = my_key else {
-                    warn!("{addr}: rotate from unregistered connection");
-                    continue;
-                };
-                match state.rotate(old, public_key, signing_key, signature) {
-                    Ok(()) => {
-                        my_key = Some(public_key);
-                        let _ = tx.send(Message::RotateOk).await;
-                        info!("{addr}: rotated key");
-                    }
-                    Err(reason) => {
-                        let _ = tx.send(Message::RotateError { reason }).await;
-                    }
                 }
             }
             Message::ResolveKey { key } => {
@@ -488,6 +466,7 @@ where
             }
             Message::Sync => {
                 if let Some(k) = &my_key {
+                    state.set_inbox(k, tx.clone());
                     let pending = state.pending_messages(k);
                     for env in pending {
                         let _ = tx.send(Message::Deliver { envelope: env }).await;
@@ -500,9 +479,9 @@ where
         }
     }
 
-    // Connection closed: remove from the online map.
+    // A closed socket stops being the inbox only when it still is the inbox.
     if let Some(k) = &my_key {
-        state.disconnect(k);
+        state.clear_inbox(k, &tx);
     }
     sink_task.abort();
     Ok(())

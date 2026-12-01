@@ -57,7 +57,7 @@ TLS is optional and sits under the frames. Give the relay a certificate and a ke
 ## What the relay does
 
 1. A client sends an envelope. The relay puts it on that mailbox key's queue.
-2. If that device is connected, the relay also pushes a copy.
+2. If that mailbox key has an inbox, the relay also pushes a copy. A connection becomes the inbox by sending `sync`. Registering or attaching only lets it send and publish.
 3. The device opens it, stores it, and acks.
 4. The ack deletes the queue entry.
 
@@ -77,7 +77,7 @@ Signet Chat does not keep a main-device flag. Before add, remove, grant, or rota
 
 `device-grant` moves the secret by sealing an ordinary envelope to the other device. Do that while the current device still works. Old history is not copied onto the new device.
 
-`rotate` is the single-device replacement: one new mailbox key, one new signing key, and every other device's queue is dropped. Use the device list when the other devices should stay.
+`rotate` publishes the next account document: one new mailbox key, one new signing key, and every other device's queue is dropped. The new secret is written beside `identity.json` before the relay accepts it. Use the device list when the other devices should stay.
 
 ## Signet Chat
 
