@@ -202,3 +202,7 @@ cargo test -p signet-e2e --test e2e
 ```
 
 That suite sends a message while the recipient is online, sends one that waits through a relay restart, repeats a session over TLS, rejects a missing invite, and checks that a rotation asks before the next message is sent.
+
+## License
+
+Signet is released under either the MIT license or the Apache License 2.0, at your option. The texts are [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
