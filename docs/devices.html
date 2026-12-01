@@ -29,7 +29,7 @@
 <header class="top">
   <p class="kicker">Devices · version 0</p>
   <h1>Several devices, one account</h1>
-  <p class="lede">Each device has its own mailbox key. The signing key authorizes the list. The exact bytes are in the <a href="spec.html#devices">specification</a>.</p>
+  <p class="lede">Each device has its own mailbox key. The signing key authorizes the list. The bytes are in the <a href="spec.html#devices">specification</a>. The timers, the grant, and the prompts on this page are the reference relay and Signet Chat.</p>
 </header>
 <main>
   <h2 id="account">The account</h2>
@@ -40,12 +40,12 @@
 
   <h2 id="queues">One queue per mailbox key</h2>
   <p>The relay stores a queue for each mailbox key. It does not copy one envelope onto every device. A sender who wants every device to receive the text looks up the list and seals one envelope to each mailbox key they have confirmed.</p>
-  <p>A device that is offline keeps its own queue. The reference relay holds an undelivered envelope for 7 days, then drops it. A device that returns inside that window sends <code>sync</code> and receives what is still waiting. A device that misses the window has missed those envelopes. By default the relay also keeps no note that they existed. A note of who sent mail to whom is a separate record, kept only when both accounts have agreed to it, as described in the <a href="security.html#log">security notes</a>.</p>
+  <p>A device that is offline keeps its own queue. The reference relay holds an undelivered envelope for 7 days, then drops it. A device that returns inside that window sends <code>sync</code> and receives what is still waiting. A device that misses the window has missed those envelopes. Version 0 keeps no note that they existed. A later note is described in the <a href="security.html#log">security notes</a>.</p>
   <p>A connection is bound to one mailbox key by register or attach. That lets it send and publish. The inbox is separate: the connection that sent <code>sync</code>. There is one inbox per mailbox key. A command does not send <code>sync</code>, so a chat session on that key keeps receiving. Mail for a different device on the same account stays in that device's queue.</p>
 
   <h2 id="adding">Adding a device</h2>
   <ol>
-    <li>The new device proves its mailbox key. It asks with <code>prove</code>, the relay answers with the same challenge used at registration, and <code>prove_finish</code> is a seal of that nonce under the new mailbox secret. There is no username on this proof. The relay remembers a successful proof for 10 minutes.</li>
+    <li>The new device proves its mailbox key. It asks with <code>prove</code>, the relay answers with the same challenge used at registration, and <code>prove_finish</code> is a seal of that nonce under the new mailbox secret. There is no username on this proof. Success is <code>prove_ok</code>. Failure is <code>prove_error</code>. The reference relay remembers a successful proof for 10 minutes.</li>
     <li>A device that holds the signing secret publishes epoch plus one, with the new mailbox key on the list. A key that was not already on the account must have a fresh proof, and it must not already belong to another username.</li>
     <li>The new device attaches to the username. <code>attach</code> is accepted when this connection has just proved a mailbox key that is already on that account. From then on, <code>sync</code>, <code>ack</code>, and <code>send</code> apply to that key.</li>
   </ol>

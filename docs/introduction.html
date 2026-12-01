@@ -88,7 +88,7 @@
   </div>
 
   <h2 id="devices">More than one device</h2>
-  <p>Each device has its own mailbox key and its own queue. The signing key signs the list. A sender seals one copy of a message to each device they have confirmed. A device that is offline still has its queue for 7 days. The full picture, including what happens when the signing secret is lost, is on the <a href="devices.html">devices page</a>.</p>
+  <p>Each device has its own mailbox key and its own queue. The signing key signs the list. A sender seals one copy of a message to each device they have confirmed. On the reference relay, a device that is offline still has its queue for 7 days. The full picture, including what happens when the signing secret is lost, is on the <a href="devices.html">devices page</a>.</p>
 
   <h2 id="seal">The seal stays a seal</h2>
   <p>The mailbox secret opens every envelope sealed to that key, including a copy someone saved and opened later. Version 0 keeps that as the property, and does not add a per-message key in order to say something else. The <a href="security.html">security notes</a> are why that lines up with the encryption, and what a storage key changes about the copy on disk.</p>

@@ -358,7 +358,7 @@ where
                     let _ = tx.send(Message::ProveOk).await;
                 } else {
                     let _ = tx
-                        .send(Message::PublishError {
+                        .send(Message::ProveError {
                             reason: "device proof failed".into(),
                         })
                         .await;
@@ -441,10 +441,10 @@ where
                         continue;
                     }
                 };
-                // Trust the envelope's `from` field to match the
-                // registered key.
+                // The connection supplies the sender. The outer field supplies the queue.
                 let mut env = envelope;
                 env.from = from;
+                env.to = to;
                 let id = env.id.clone();
                 if state.enqueue(&to, env).await {
                     info!("send queued for key {:?}", &to[..4]);
@@ -642,8 +642,8 @@ mod tests {
                 to: bob_public,
                 envelope: Envelope {
                     id: "m-restart".into(),
-                    from: alice_mail.public_key().to_bytes(),
-                    to: bob_public,
+                    from: [9u8; 32],
+                    to: [8u8; 32],
                     created_at: 1,
                     nonce: sealed.nonce,
                     ciphertext: sealed.ciphertext,
@@ -676,6 +676,8 @@ mod tests {
         let pending = state.pending_messages(&bob_public);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, "m-restart");
+        assert_eq!(pending[0].from, alice_mail.public_key().to_bytes());
+        assert_eq!(pending[0].to, bob_public);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

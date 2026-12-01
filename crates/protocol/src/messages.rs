@@ -47,6 +47,7 @@ pub mod tag {
     pub const ATTACH: u8 = 30;
     pub const ATTACH_OK: u8 = 31;
     pub const ATTACH_ERROR: u8 = 32;
+    pub const PROVE_ERROR: u8 = 33;
 }
 
 /// A message sent between client and server.
@@ -112,8 +113,12 @@ pub enum Message {
         box_nonce: [u8; 24],
         ciphertext: Vec<u8>,
     },
-    /// Server → Client: the mailbox key may be added to an account for a short time.
+    /// Server → Client: the mailbox proof succeeded.
+    ///
+    /// A later publish accepts the key only while this relay still honors the proof.
     ProveOk,
+    /// Server → Client: the mailbox proof failed.
+    ProveError { reason: String },
 
     /// Client → Server: replace the signed device list.
     Publish {
@@ -168,8 +173,9 @@ pub enum Message {
 
 /// A single encrypted message as seen by the server.
 ///
-/// `from` and `to` are the sender's and recipient's public keys, their real
-/// identities. Usernames are not used for routing.
+/// `from` is the mailbox key bound to the sending connection. `to` is the
+/// queue that accepted the envelope. The relay sets both before it stores
+/// the envelope. Usernames are not used for routing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Envelope {
     /// Unique message id (client-generated) for dedup and ACK.

@@ -42,11 +42,11 @@
     </li>
     <li>
       <strong>A relay that forgets by default</strong>
-      <span>An acknowledged envelope is deleted, and undelivered mail expires. A note of who sent mail to whom is kept only when both accounts have signed to allow it.</span>
+      <span>An acknowledged envelope is deleted. The relay may expire undelivered mail. Version 0 keeps no note of who sent mail to whom.</span>
     </li>
     <li>
       <strong>A later key change that stops</strong>
-      <span>The previous signing key signs the next document. After the first pin, sealing to a new key waits until the fingerprints have been compared.</span>
+      <span>The previous signing key signs the next document. A newer epoch replaces the one a client already accepted when the signature verifies. Signet Chat then compares fingerprints before it seals to a new key.</span>
     </li>
   </ul>
   <div class="cards">

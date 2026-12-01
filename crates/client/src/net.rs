@@ -308,7 +308,7 @@ where
             }
             Message::AttachOk => return Ok(()),
             Message::AttachError { reason } => anyhow::bail!("attach failed: {reason}"),
-            Message::PublishError { reason } => anyhow::bail!("device proof failed: {reason}"),
+            Message::ProveError { reason } => anyhow::bail!("device proof failed: {reason}"),
             _ => {}
         }
     }
@@ -391,7 +391,7 @@ pub async fn prove_mailbox(relay: &Relay, secret: &SecretKey) -> Result<()> {
                 .context("send device proof finish")?;
             }
             Message::ProveOk => return Ok(()),
-            Message::PublishError { reason } => anyhow::bail!("device proof failed: {reason}"),
+            Message::ProveError { reason } => anyhow::bail!("device proof failed: {reason}"),
             _ => {}
         }
     }

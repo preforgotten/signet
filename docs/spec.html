@@ -41,6 +41,7 @@
     <li>The binary messages inside a frame, including the sealed envelope those messages carry.</li>
   </ol>
   <p>It does not cover how a client stores history on its own disk. A client may keep plaintext, or seal it under a local key. Peers never see that choice. It does not cover copying old history onto a new device. What the seal opens is in <a href="#sealed-payload">section 9</a>. Why version 0 keeps long-term mailbox keys is in the <a href="security.html">security notes</a>. TLS is a wrapper around the TCP connection, specified only as that wrapper in <a href="#transport">section 3</a>.</p>
+  <p>The epoch check, an ack after the plaintext is stored, and the queue move are capabilities of version 0. They add no frame. How long a relay remembers a proof, how long it keeps an unacknowledged envelope, which usernames it accepts, how a client spells a fingerprint, and how a client carries the signing secret are choices a relay or a client makes. The reference choices are on the other pages of this site.</p>
 
   <h2 id="identities">2. Identities</h2>
   <p>An account is a username, one Ed25519 signing key, and one or more X25519 mailbox keys:</p>
@@ -49,12 +50,12 @@
     <li>the 32-byte signing key authorizes the device list and a replacement of the signing key</li>
   </ul>
   <p>The first device to register is epoch 1: that one mailbox key, and an empty account signature. A later device list is epoch plus one, signed by the signing key that was current before the change. The relay stores one queue per mailbox key.</p>
-  <p>A username is a display alias stored by the relay. It is a UTF-8 string compared exactly, with no case folding and no Unicode normalization. The relay does not restrict which strings are legal.</p>
-  <p>The relay will tell a client whatever keys it currently has stored for a username. A client that cares which person those keys belong to compares a fingerprint of each 32-byte key with the other person over some other channel. The reference fingerprint is hex of the first 8 bytes of SHA-256, with the bytes separated by colons.</p>
+  <p>A username is a display alias stored by the relay. It is a UTF-8 string compared exactly, with no case folding and no Unicode normalization. A relay may reject a username. Accepted names compare as their exact bytes.</p>
+  <p>A lookup returns the keys the relay currently stores for a username. Deciding that those keys belong to a particular person happens outside the relay.</p>
 
   <h2 id="transport">3. Transport</h2>
   <p>The client opens one TCP connection to the relay and keeps it open for the session. Either side may close it at any time.</p>
-  <p>TLS may wrap that TCP connection. It does not change the frames. Inside TLS, or on a bare socket, the bytes are the frames in <a href="#framing">section 4</a>. The reference server turns TLS on when it is given a certificate and a private key. The reference client turns TLS on when it is given that certificate, or the CA that signed it, and trusts nothing else. A TLS client cannot speak to a plain socket, and the reverse is also true.</p>
+  <p>TLS may wrap that TCP connection. It does not change the frames. Inside TLS, or on a bare socket, the bytes are the frames in <a href="#framing">section 4</a>. A TLS client cannot speak to a plain socket, and the reverse is also true.</p>
   <p>Without TLS, anyone on the path can see who is connected, when frames are sent, and how large they are. Confidentiality of the message text comes from the seal in <a href="#sealed-payload">section 9</a> either way.</p>
 
   <h2 id="framing">4. Framing</h2>
@@ -124,6 +125,7 @@
       <tr><td>30</td><td><code>attach</code></td></tr>
       <tr><td>31</td><td><code>attach_ok</code></td></tr>
       <tr><td>32</td><td><code>attach_error</code></td></tr>
+      <tr><td>33</td><td><code>prove_error</code></td></tr>
     </tbody>
   </table>
   <p>An unknown tag is an error and closes the connection. Fields follow the tag in the order given for that message. A field is not tagged again.</p>
@@ -154,15 +156,16 @@
       <tr><td>16 <code>deliver</code></td><td>S→C</td><td>An envelope from the recipient's queue.</td></tr>
       <tr><td>17 <code>ack</code></td><td>C→S</td><td>The client has stored this id. Remove it from the queue.</td></tr>
       <tr><td>18 <code>sync</code></td><td>C→S</td><td>Make this connection the inbox, then push every envelope still queued.</td></tr>
-      <tr><td>24 <code>prove</code></td><td>C→S</td><td>Ask to prove a mailbox key that is not yet a username.</td></tr>
+      <tr><td>24 <code>prove</code></td><td>C→S</td><td>Show possession of a mailbox secret.</td></tr>
       <tr><td>25 <code>prove_finish</code></td><td>C→S</td><td>Open the challenge for that mailbox key.</td></tr>
-      <tr><td>26 <code>prove_ok</code></td><td>S→C</td><td>The proof is fresh for ten minutes.</td></tr>
+      <tr><td>26 <code>prove_ok</code></td><td>S→C</td><td>The mailbox proof succeeded.</td></tr>
       <tr><td>27 <code>publish</code></td><td>C→S</td><td>Replace the signed device list.</td></tr>
       <tr><td>28 <code>publish_ok</code></td><td>S→C</td><td>The device list is stored.</td></tr>
       <tr><td>29 <code>publish_error</code></td><td>S→C</td><td>The device list was rejected.</td></tr>
       <tr><td>30 <code>attach</code></td><td>C→S</td><td>Bind this connection to a mailbox key already on the account.</td></tr>
       <tr><td>31 <code>attach_ok</code></td><td>S→C</td><td>This connection is bound. It may send and publish. It does not yet receive.</td></tr>
       <tr><td>32 <code>attach_error</code></td><td>S→C</td><td>The key was not proved here, or it is not on the account.</td></tr>
+      <tr><td>33 <code>prove_error</code></td><td>S→C</td><td>The mailbox proof failed.</td></tr>
     </tbody>
   </table>
 
@@ -190,7 +193,6 @@ register_error:      tag=6   string reason</code></pre>
   <ul>
     <li>The username, the mailbox key, and the signing key are all new.</li>
     <li>This exact triple is already registered. Reconnecting repeats the proof.</li>
-    <li>The username is already registered to this mailbox key and the stored signing key is still 32 zero bytes. The signing key in this registration is stored.</li>
   </ul>
   <p>On success the relay publishes the directory entry, binds this connection to the mailbox key, and replies <code>register_ok</code>. Binding does not make the connection the inbox.</p>
   <p>On failure the relay replies <code>register_error</code> and binds nothing. A failed proof uses the reason <code>registration proof failed</code>. A directory conflict uses <code>username or key already registered</code>.</p>
@@ -204,9 +206,9 @@ resolve_key:         tag=9   bytes32 key
 resolve_key_result:  tag=10  flag  [string username if flag is 1]
 list_users:          tag=11
 user_list:           tag=12  u32 count  string username × count</code></pre>
-  <p><code>lookup</code> of an unknown username returns a flag of <code>0</code>, then epoch <code>0</code>, a device count of <code>0</code>, and an empty <code>account_signature</code>. <code>lookup</code> of a known username returns the signing key behind a flag of <code>1</code>, then the epoch, the device mailbox keys, and the signature over that document. The device list is the whole account. An empty signature is the registration root. A missing signing key, or a signing key of 32 zero bytes, means the reference client treats the lookup as not found. Replacing the signing key is a later document, signed by the key it replaces.</p>
+  <p><code>lookup</code> of an unknown username returns a flag of <code>0</code>, then epoch <code>0</code>, a device count of <code>0</code>, and an empty <code>account_signature</code>. <code>lookup</code> of a known username returns the signing key behind a flag of <code>1</code>, then the epoch, the device mailbox keys, and the signature over that document. The device list is the whole account. An empty signature is the registration root. A signing key of 32 zero bytes is not a registered signing key. Replacing the signing key is a later document, signed by the key it replaces.</p>
   <p><code>resolve_key</code> answers for every device mailbox key on the account.</p>
-  <p><code>resolve_key</code> of an unknown key returns a flag of <code>0</code>. <code>user_list</code> is every registered username. The reference server sorts them in byte order of the UTF-8 string.</p>
+  <p><code>resolve_key</code> of an unknown key returns a flag of <code>0</code>. <code>user_list</code> is every registered username. The order is the relay's choice.</p>
   <p>These queries are not authenticated. The directory is public.</p>
 
   <h3>6.4 Send</h3>
@@ -225,9 +227,9 @@ blob ciphertext</code></pre>
   <table>
     <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
     <tbody>
-      <tr><td><code>id</code></td><td>Opaque string chosen by the sender. ACK and deduplication use it. A sender must choose an id that does not collide with another envelope still sitting in that recipient's queue. The reference client uses a UUID version 4.</td></tr>
-      <tr><td><code>from</code></td><td>Sender public key. The server overwrites this with the public key registered on the sending connection before the envelope is stored or delivered. Clients must seal the payload to that same key.</td></tr>
-      <tr><td><code>to</code></td><td>Intended recipient. A conforming client sets this equal to the outer <code>send.to</code>. The server routes on the outer field and stores <code>envelope.to</code> unchanged.</td></tr>
+      <tr><td><code>id</code></td><td>Opaque string chosen by the sender. ACK and deduplication use it. A sender must choose an id that does not collide with another envelope still sitting in that recipient's queue. <code>ack</code> removes every queued envelope with that id.</td></tr>
+      <tr><td><code>from</code></td><td>Sender mailbox key. The relay overwrites this with the mailbox key bound to the sending connection before the envelope is stored or delivered. Clients must seal the payload to that same key.</td></tr>
+      <tr><td><code>to</code></td><td>Recipient mailbox key. The relay overwrites this with the outer <code>send.to</code>, which is the queue that accepted the envelope. Clients must seal the payload to that key.</td></tr>
       <tr><td><code>created_at</code></td><td>Unix time in milliseconds, set by the sender. The server does not check it.</td></tr>
       <tr><td><code>nonce</code></td><td>24 fresh random bytes. See <a href="#sealed-payload">section 9</a>.</td></tr>
       <tr><td><code>ciphertext</code></td><td>Sealed plaintext. Opaque to the server.</td></tr>
@@ -238,37 +240,37 @@ blob ciphertext</code></pre>
   <pre><code>deliver: tag=16  envelope
 ack:     tag=17  string id
 sync:    tag=18</code></pre>
-  <p><code>deliver</code> carries one queued envelope. <code>ack</code> names an id in the queue of the mailbox key this connection is bound to. <code>sync</code> makes this connection the inbox for that key, replacing any previous inbox, and then asks for a <code>deliver</code> of every envelope still in the queue. The reference client sends <code>sync</code> from a chat session and not from a command.</p>
+  <p><code>deliver</code> carries one queued envelope. <code>ack</code> names an id in the queue of the mailbox key this connection is bound to. <code>sync</code> makes this connection the inbox for that key, replacing any previous inbox, and then asks for a <code>deliver</code> of every envelope still in the queue. A connection that only sends or publishes does not send <code>sync</code>.</p>
 
   <h3>6.7 Replacing the signing key</h3>
-  <p>Replacing the signing key is a <code>publish</code> of the next account document. The epoch is one past the stored document. The document names the new signing key and the device list that remains. The signature is by the signing key the document replaces. The reference client also replaces its own mailbox key in that document: it proves the new mailbox key, writes the new secrets beside <code>identity.json</code>, and publishes a list of that one key. The queue moves because the publisher removed its own key and added exactly one. Other devices' queues are dropped. Envelopes already queued stay sealed to the old mailbox key. The reference client keeps that secret until the next replacement.</p>
-  <p>A contact accepts the document when its epoch is newer than the pinned one and the signature verifies under the pinned signing key. The contact compares the new fingerprints before sealing to the new keys. A document that does not verify is refused. There is no other acceptance rule.</p>
+  <p>Replacing the signing key is a <code>publish</code> of the next account document. The epoch is one past the stored document. The document names the new signing key and the device list that remains. The signature is by the signing key the document replaces. A document that removes the publisher's own mailbox key and adds exactly one new key moves that queue, as in <a href="#devices">section 6.8</a>.</p>
+  <p>A client that has accepted an account document accepts a later lookup when the epoch is greater and the signature verifies under the signing key of the document it already holds. An older epoch, or a signature that does not verify under that key, leaves the accepted document unchanged. The first accepted document may be the registration root, whose signature is empty.</p>
 
   <h3 id="devices">6.8 Devices</h3>
   <pre><code>prove:          tag=24  bytes32 public_key
 prove_finish:   tag=25  bytes24 box_nonce  blob ciphertext
 prove_ok:       tag=26
+prove_error:    tag=33  string reason
 publish:        tag=27  u64 epoch  bytes32 signing_key  u32 count  bytes32 device × count  bytes64 signature
 publish_ok:     tag=28
 publish_error:  tag=29  string reason
 attach:         tag=30  string username
 attach_ok:      tag=31
 attach_error:   tag=32  string reason</code></pre>
-  <p><code>prove</code> asks the relay to check a mailbox key that does not yet have a username. The relay answers with <code>register_challenge</code>. <code>prove_finish</code> is the same seal as registration: the mailbox secret seals the challenge nonce to <code>challenge_key</code>. There is no Ed25519 signature on this proof. On success the relay replies <code>prove_ok</code> and remembers the proof for 10 minutes. On failure it replies <code>publish_error</code>.</p>
+  <p><code>prove</code> shows possession of a mailbox secret. The key may already be on an account: <code>attach</code> requires this proof on the same connection. The relay answers with <code>register_challenge</code>. <code>prove_finish</code> is the same seal as registration: the mailbox secret seals the challenge nonce to <code>challenge_key</code>. There is no Ed25519 signature on this proof. On success the relay replies <code>prove_ok</code>. On failure it replies <code>prove_error</code>. A later <code>publish</code> accepts a new mailbox key only while the relay still honors that proof. How long the proof remains valid is the relay's choice. <code>reason</code> is human-readable and not parsed.</p>
   <p><code>publish</code> replaces the device list. The connection must already be attached to a mailbox key that is on the account. The relay accepts only when all of these hold:</p>
   <ul>
     <li><code>epoch</code> is the stored epoch plus one. A stored epoch of 0 is treated as 1.</li>
-    <li>The device list is not empty. The relay sorts it as raw bytes and drops duplicates before checking the signature.</li>
+    <li>The device list is not empty, and the whole frame fits in the limit from <a href="#limits">section 11</a>. The relay sorts the list as raw bytes and drops duplicates before checking the signature.</li>
     <li><code>signature</code> verifies under the signing key stored before this document.</li>
     <li>The signed bytes are the 17 bytes <code>signet.account.v0</code>, one zero byte, the epoch as a <code>u64</code>, the signing key in the document, a <code>u32</code> count, and each device mailbox key in sorted order.</li>
-    <li>Every mailbox key that was not already on the account has a <code>prove</code> newer than 10 minutes, and is not already bound to a different username.</li>
+    <li>Every mailbox key that was not already on the account has a proof this relay still accepts, and is not already bound to a different username.</li>
     <li>A signing key that differs from the stored one is not already bound to a different username.</li>
   </ul>
-  <p>On success the relay stores the document and replies <code>publish_ok</code>. A removed mailbox key loses its queue. The exception is a publisher who removes their own key and adds exactly one new key: that queue moves to the new key. The inbox moves with it only when this connection was already the inbox. If the publisher's key is removed in any other way, that queue is dropped and the connection is no longer bound. <code>publish_error</code> changes nothing. <code>reason</code> is human-readable.</p>
-  <p><code>attach</code> binds this connection to a mailbox key proved earlier on the same connection, when that key is already on <code>username</code>. <code>attach_ok</code> means <code>send</code>, <code>ack</code>, <code>sync</code>, and <code>publish</code> now apply to that key. It does not make the connection the inbox. A device that is not the account's original mailbox key connects this way. The reference client tries <code>register</code> first, and on the reason <code>username or key already registered</code> it proves and attaches.</p>
-  <p>The relay does not copy one envelope onto every device. A sender who wants every device to receive the text sends one envelope to each confirmed mailbox key.</p>
-  <p>The account signing secret is what authorizes the next document. The relay cannot replace it. A client must say so when the account is created, again before that secret is copied to another device, and again when a device that holds it is removed. Losing every copy means no further device can be added and the account cannot be rotated.</p>
-  <p>Signet Chat copies that secret by sealing an ordinary envelope. The plaintext is the 15 bytes <code>signet.grant.v0</code>, one zero byte, and the 32-byte Ed25519 seed. The relay treats it as any other envelope. The receiving device stores the seed only when its public key is the signing key in the account lookup, and can then publish. Anything else is stored as an ordinary message. A later copy of that mailbox secret opens the frame when the frame was kept.</p>
+  <p>On success the relay stores the document and replies <code>publish_ok</code>. A removed mailbox key loses its queue. The exception is a publisher who removes their own key and adds exactly one new key: that queue moves to the new key. The inbox moves with it only when this connection was already the inbox. If the publisher's key is removed in any other way, that queue is dropped and the connection is no longer bound. <code>publish_error</code> changes nothing. <code>reason</code> is human-readable and not parsed.</p>
+  <p><code>attach</code> binds this connection to a mailbox key proved earlier on the same connection, when that key is already on <code>username</code>. <code>attach_ok</code> means <code>send</code>, <code>ack</code>, <code>sync</code>, and <code>publish</code> now apply to that key. It does not make the connection the inbox.</p>
+  <p>The relay does not copy one envelope onto every device. A sender who wants every device to receive the text sends one envelope to each mailbox key.</p>
+  <p>The account signing secret is what authorizes the next document. The relay stores the public half and cannot replace the secret. Losing every copy means no further document can be published. Devices already on the list keep their queues. The way a client copies that secret is on the <a href="devices.html">devices page</a>.</p>
 
   <h2 id="delivery">7. Delivery</h2>
   <blockquote>
@@ -281,11 +283,10 @@ attach_error:   tag=32  string reason</code></pre>
   </ol>
   <p>The queued copy remains after the push. A connection that dies between <code>deliver</code> and <code>ack</code> does not lose the envelope.</p>
   <p><code>sync</code> records this connection as the inbox for its bound mailbox key, replacing any previous inbox, then writes a <code>deliver</code> for each envelope currently in that queue. It removes none of them. <code>ack</code> removes every queued envelope for that recipient whose <code>id</code> is equal to the ack'd id. An ack for an unknown id is ignored.</p>
-  <p>The relay may deliver the same envelope more than once. A client must treat <code>id</code> as idempotent: storing an envelope it has already stored is a success, and it still must ack. The reference client does this with an insert that ignores a repeated id.</p>
+  <p>The relay may deliver the same envelope more than once. A client must treat <code>id</code> as idempotent: storing an envelope it has already stored is a success, and it still must ack.</p>
   <p>A client must ack only after the plaintext has been stored somewhere the client can read it again after a restart. Acknowledging before that store is what loses mail.</p>
   <p>A client that wants to receive should send <code>sync</code> after it is bound, including on reconnect. A client that only sends or publishes does not.</p>
-  <p>The relay may drop a queued envelope after a finite time. The reference server drops envelopes 7 days after they were queued, and scans for them about once a minute. It writes the queue to disk beside the username directory by replacing the file, and loads envelopes that are still inside the TTL when it starts again. Acknowledged envelopes are not kept.</p>
-  <p>By default that deletion is the end of the relay's memory of the send. Version 0 defines no correspondence log, so a conforming relay keeps none. A later version that adds one records one note per send between two accounts, and only after both current signing keys have signed to allow it. A signing-key change ends that consent. Either account can stop further notes alone. Starting again takes both signatures. Deleting notes already recorded requires both signatures. A note names the two accounts and a time. It includes no separate counter, no sequence number, and no plaintext.</p>
+  <p>The relay may drop a queued envelope after a finite time. Acknowledged envelopes are not kept. Version 0 defines no correspondence record. A conforming relay keeps none.</p>
 
   <h2 id="relay">8. What the relay may do with an envelope</h2>
   <p>The relay may read every field of the envelope. It must not be required to understand <code>ciphertext</code>. It cannot produce a <code>deliver</code> that the recipient will accept as coming from a registered sender unless it can seal to that sender's secret key, which the relay does not have. It can drop, delay, replay, and reorder. Clients recover from replay by the <code>id</code> rule and from loss of the TCP connection by <code>sync</code>.</p>
@@ -303,12 +304,12 @@ attach_error:   tag=32  string reason</code></pre>
     <li><code>Envelope.ciphertext</code> is the 16-byte tag followed by the encrypted plaintext. The nonce is not prefixed to the ciphertext. It travels in <code>nonce</code>.</li>
   </ol>
   <p>A fresh <code>nonce</code> must be used for every seal under the same pair of long-term keys. The nonce is public.</p>
-  <p>Opening recomputes <code>shared</code> from the recipient's secret and <code>envelope.from</code>, then checks the tag. A bad tag must cause the client to discard the envelope. The reference client does not ack a frame it cannot open, so the relay will offer it again until the TTL.</p>
+  <p>Opening recomputes <code>shared</code> from the recipient's secret and <code>envelope.from</code>, then checks the tag. A bad tag must cause the client to discard the envelope. A client that discards an envelope and will never be able to open it may ack it. A client that might open it later leaves it unacked, and the relay may offer it again until the envelope expires.</p>
   <p>This seal proves the sender holds the secret for <code>from</code>. The same long-term secrets open a later copy of the frame. Version 0 seals to these mailbox keys. It defines no ratchets, no sessions, and no per-message keys. The <a href="security.html">security notes</a> explain why the protocol stays with that property.</p>
 
   <h2 id="versioning">10. Versioning</h2>
   <p><code>PROTOCOL_VERSION</code> is <code>0</code>. A <code>hello</code> whose version is not <code>0</code> is rejected.</p>
-  <p>Version 0 is this layout: the frames, the seal, one account document, a connection bound by <code>register</code> or <code>attach</code>, and an inbox only after <code>sync</code>.</p>
+  <p>Version 0 is this layout: the frames, the seal, one account document, a connection bound by <code>register</code> or <code>attach</code>, an inbox only after <code>sync</code>, and a mailbox proof answered by <code>prove_ok</code> or <code>prove_error</code>.</p>
 
   <h2 id="limits">11. Limits</h2>
   <table>
@@ -319,19 +320,23 @@ attach_error:   tag=32  string reason</code></pre>
       <tr><td>Nonce</td><td>24 bytes</td></tr>
       <tr><td>Authentication tag</td><td>16 bytes, prepended to <code>ciphertext</code></td></tr>
       <tr><td>Protocol version</td><td>0</td></tr>
-      <tr><td>Device proof lifetime</td><td>10 minutes</td></tr>
     </tbody>
   </table>
   <p>Ciphertext is raw bytes inside the frame, so a message can use almost the whole mebibyte. One message is one frame. Version 0 has no chunking.</p>
 
   <h2 id="out-of-scope">12. Out of scope</h2>
+  <p>These can be chosen without a new frame. They are not capabilities of version 0.</p>
   <ul>
-    <li>The passphrase, Argon2id wrapping, and the local storage key that seals <code>signet.db</code>.</li>
-    <li>Whether a client pins keys and asks a person before trusting a change. The reference client does. The relay does not.</li>
-    <li>WebSocket, or any framing besides the length prefix. TLS wraps the TCP connection and does not replace the frame.</li>
+    <li>How long a relay remembers a device proof, and how long it keeps an unacknowledged envelope.</li>
+    <li>Which username strings a relay accepts, beyond exact UTF-8 comparison.</li>
+    <li>How a client spells a fingerprint, whether it pins keys, and whether it asks before sealing to a new key.</li>
+    <li>How a client copies the account signing secret. The ciphertext of an envelope is opaque.</li>
+    <li>A client's choice to publish a one-device document when it replaces its own keys. The queue-move rule in <a href="#devices">section 6.8</a> still applies to that document.</li>
+    <li>The passphrase, Argon2id wrapping, and the local storage key that seals a client's own history.</li>
     <li>Copying an existing history onto a newly added device.</li>
-    <li>The frames of a correspondence log. The consent rule is in <a href="#delivery">section 7</a>. Version 0 defines no messages for it.</li>
+    <li>The frames of a correspondence record. Version 0 defines none. The settled design for a later note is in the <a href="security.html">security notes</a>.</li>
     <li>Expiry of messages after they have been acknowledged.</li>
+    <li>WebSocket, or any framing besides the length prefix. TLS wraps the TCP connection and does not replace the frame.</li>
   </ul>
 </main>
 </div>

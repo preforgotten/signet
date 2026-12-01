@@ -9,10 +9,10 @@ Signet Chat, in this same tree, is the reference application. Another implementa
 ## Characteristics
 
 - **The seal is the security.** The body is `crypto_box` to the recipient's mailbox key. A later copy of that secret opens envelopes that were kept. Version 0 does not add a ratchet to claim a different property. The reason is in the [security notes](docs/security.html).
-- **The relay is a queue.** It stores usernames, public keys, and envelopes that have not been acknowledged. An acknowledged envelope is deleted. Undelivered mail expires after 7 days. By default it keeps no durable note of who sent mail to whom. A note is kept only when both accounts have signed to allow it. Either account can stop further notes, and deleting notes already kept takes both signatures. Version 0 defines no frames for that note, so a version 0 relay keeps none.
+- **The relay is a queue.** It stores the account and the envelopes that have not been acknowledged. An acknowledged envelope is deleted. The relay may expire undelivered mail. Version 0 defines no correspondence record. The reference relay expires undelivered mail after 7 days.
 - **Three keys, three jobs.** The mailbox key seals. The signing key authorizes a change of keys or of devices. The storage key seals local history and never goes on the wire.
 - **One mailbox key per device.** The signing key signs the list. Each device has its own queue. A sender who wants every device to receive the text seals one envelope per confirmed device. See [devices](docs/devices.html).
-- **A key change is a stop.** The previous signing key signs the next document. A client that has pinned the old key compares fingerprints before it seals to the new one.
+- **A key change is the next document.** The previous signing key signs it, and the epoch moves by one. A client accepts that document when the epoch is newer and the signature verifies under the key it already accepted. Signet Chat compares fingerprints before it seals to a key it has not confirmed.
 
 ## The three keys
 
@@ -137,7 +137,7 @@ Rotate Alice's keys, then compare the new signing fingerprint with Bob. His next
 cargo run -p signet-chat -- rotate
 ```
 
-A second device uses the same username, in its own home directory. On that device, create the user and prove the mailbox key. The proof is fresh for 10 minutes:
+A second device uses the same username, in its own home directory. On that device, create the user and prove the mailbox key. The reference relay keeps that proof for 10 minutes:
 
 ```sh
 cargo run -p signet-chat -- user create alice

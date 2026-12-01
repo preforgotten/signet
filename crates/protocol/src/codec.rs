@@ -145,6 +145,10 @@ pub fn encode_body(msg: &Message) -> std::io::Result<Vec<u8>> {
             w.blob(ciphertext)?;
         }
         Message::ProveOk => w.u8(tag::PROVE_OK),
+        Message::ProveError { reason } => {
+            w.u8(tag::PROVE_ERROR);
+            w.str(reason)?;
+        }
         Message::Publish {
             epoch,
             signing_key,
@@ -281,6 +285,7 @@ pub fn decode_body(body: &[u8]) -> std::io::Result<Message> {
             ciphertext: r.blob()?,
         },
         tag::PROVE_OK => Message::ProveOk,
+        tag::PROVE_ERROR => Message::ProveError { reason: r.str()? },
         tag::PUBLISH => {
             let epoch = r.u64()?;
             let signing_key = r.arr()?;
@@ -530,6 +535,9 @@ mod tests {
                 ciphertext: vec![1],
             },
             Message::ProveOk,
+            Message::ProveError {
+                reason: "device proof failed".into(),
+            },
             Message::Publish {
                 epoch: 2,
                 signing_key: [5u8; 32],

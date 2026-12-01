@@ -167,6 +167,7 @@ impl ServerState {
         self.proofs.insert(public_key, now_ms());
     }
 
+    /// The reference relay honors a proof for ten minutes. The protocol leaves the duration to the relay.
     fn proof_fresh(&self, public_key: &[u8; 32]) -> bool {
         const FRESH_MS: u64 = 10 * 60 * 1000;
         self.proofs
@@ -437,8 +438,9 @@ impl ServerState {
     ///
     /// Returns false if either key is already bound to a different username,
     /// or the username is bound to a different X25519 key. Re-registering the
-    /// same pair is allowed. A legacy record with an unset signing key may
-    /// adopt one.
+    /// same pair is allowed. An old `users.json` that stored no signing key
+    /// may adopt one for that same mailbox key. Lookup hides that record
+    /// until then. The adoption is a file migration, not a protocol rule.
     pub fn register(&self, username: &str, public_key: [u8; 32], signing_key: [u8; 32]) -> bool {
         let _guard = self.persist.lock().unwrap();
         self.register_locked(username, public_key, signing_key)

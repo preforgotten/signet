@@ -74,18 +74,19 @@
     <li>The account document is signed. A device list or a signing key that does not verify under the key a client already pinned is refused.</li>
     <li>A new key that does verify still waits for a fingerprint comparison before the reference client seals to it. The comparison happens on a channel other than this relay.</li>
     <li>The reference client acknowledges an envelope only after the plaintext is stored somewhere it can read again after a restart. The relay keeps the envelope until that ack, or until the envelope expires.</li>
-    <li>By default the relay keeps no durable note of who sent mail to whom. An acknowledged envelope is deleted. A note is a separate choice, described below.</li>
+    <li>Version 0 keeps no note of who sent mail to whom. An acknowledged envelope is deleted. A later note is a separate design, described below.</li>
     <li>TLS can wrap the TCP connection. It hides frame sizes from the path. The frames inside are unchanged, and the relay still sees them.</li>
   </ul>
 
   <h2 id="log">What the relay remembers</h2>
-  <p>After an envelope is acknowledged, the default is that the relay's copy of that send is gone. What remains is the directory: usernames, public keys, and the signed device list. Undelivered envelopes stay in the queue until they are acknowledged or they expire. That queue is the mail itself, not a log of mail already delivered.</p>
+  <p>Version 0 defines no correspondence record. A version 0 relay keeps none. The rule below is the settled design for a later set of messages, and it is not a capability of this version.</p>
+  <p>After an envelope is acknowledged, the relay's copy of that send is gone. What remains is the directory: usernames, public keys, and the signed device list. Undelivered envelopes stay in the queue until they are acknowledged or the relay expires them. That queue is the mail itself, not a log of mail already delivered.</p>
   <p>A correspondence note is optional, and it starts only when both accounts sign to allow it. One send between those accounts is one note, even when the text is sealed to several devices. The note names the two accounts and the time. It carries no separate counter, no sequence number, and no plaintext. A list of times can be counted. That count is the list itself.</p>
   <p>The account signing key is what signs the consent, the stop, and the deletion. A device that has not been given that secret cannot do any of the three. Replacing the signing key ends the consent. The new key signs again if the notes are to continue. After a stop, starting again takes both signatures, as the first time did.</p>
   <p>Either account can stop further notes by itself. From that moment the relay records nothing new for that pair. Notes already written were recorded because both accounts agreed, so deleting them takes both signatures. One account cannot sign to allow the log and then erase it alone. If the other account is gone, or refuses, the notes already written stay. A deletion removes the relay's copy. A copy someone already kept elsewhere remains theirs.</p>
   <p>The signatures bind a relay that follows them. A relay that ignores the signatures can keep a note it was not allowed to keep, or refuse a deletion both accounts signed. That is the same trust the queue already requires.</p>
   <p>The note can tell a device that something was sent during a gap, and when. It does not bring the envelope back after the queue has expired.</p>
-  <p>Version 0 defines no frames for those signatures. A version 0 relay, including the reference relay, keeps no correspondence note. The default is the whole of what this version does. The rule above is settled for the messages that add the note.</p>
+  <p>Those signatures have no frames in version 0. The reference relay keeps no correspondence note.</p>
 
   <h2 id="visible">What stays visible</h2>
   <p>The directory is public. Anyone who can ask the relay can learn which usernames exist and which public keys they currently publish. Without TLS, the path can also see who connects, when frames are sent, and how large they are. With TLS, that view stops at the path. The relay itself still sees the sizes, the timing, and which mailbox key is attached.</p>
